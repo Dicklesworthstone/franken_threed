@@ -199,17 +199,23 @@ for (const order of [-1, 1]) test(`SHARED fog sees another FULL draw's uploaded 
   const material = new T.MeshBasicNodeMaterial(); material.colorNode = N.materialColor;
   const other = new T.Mesh(f.object.geometry, material); other.frustumCulled = false; f.scene.add(other);
   t.after(() => material.dispose());
+  // A later frame can reuse the same physical texture. Observe its pixels at
+  // submission, before a subsequent write changes the recorded binding's view.
+  const {queue, snapshots} = f.device, sampled = [], submit = queue.submit;
+  queue.submit = commands => {
+    submit.call(queue, commands);
+    for (const {pipeline, groups} of snapshots.at(-1)) if (pipeline.vertex.entryPoint === 'main')
+      sampled.push([...groups.values()].flatMap(({group}) => group.entries ?? [])
+        .map(entry => entry.resource?.texture?.pixels?.[0]));
+  };
   f.renderer.render(f.scene, f.camera);
   pixels.fill(91); texture.needsUpdate = true; f.renderer.render(f.scene, f.camera);
   other.visible = false; pixels.fill(177); texture.needsUpdate = true; f.renderer.render(f.scene, f.camera);
   other.visible = true; pixels.fill(220); texture.needsUpdate = true; f.renderer.render(f.scene, f.camera);
   pixels.fill(255); texture.needsUpdate = true;
   await f.renderer.waitForGPU();
-  const draws = f.device.snapshots.flat().filter(draw => draw.pipeline.vertex.entryPoint === 'main');
-  const sampled = draw => [...draw.groups.values()].flatMap(({group}) => group.entries ?? [])
-    .map(entry => entry.resource?.texture).filter(Boolean);
-  assert.equal(draws.length, 7);
+  assert.equal(sampled.length, 7);
   for (const [index, value] of [17, 17, 91, 91, 91, 220, 220].entries())
-    assert.ok(sampled(draws[index]).some(input => input.pixels?.[0] === value), `draw ${index} retains source pixel ${value}`);
+    assert.ok(sampled[index].includes(value), `draw ${index} retains source pixel ${value}`);
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });

@@ -49,6 +49,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
   const history = createWebGLInstanceHistory({maxBytes, maxAttributes: maxMeshes * 16, geometry: true});
   const geometry = createThreePassGeometry(three, history, {maxGeometries: maxMeshes * 4, maxBytes});
   const skeletons = createThreePassSkeletons(three);
+  history.defaultVertexUpload = three.BufferAttribute.prototype.onUploadCallback;
   history.geometryView = geometry.live;
   history.wireframeGeometry = geometry.wireframeGeometry;
   const sources = new Map(); let rigidSources = new WeakMap();

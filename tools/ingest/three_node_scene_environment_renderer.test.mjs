@@ -112,6 +112,35 @@ test('disabled or unused scene environments keep existing fixed ArrayCamera rend
   }
 });
 
+for (const Material of [THREE.MeshStandardMaterial, THREE.MeshPhysicalMaterial])
+test(`unlit deferred ${Material.name} markers share construction and keep separate colors`, async t => {
+  const f = await fixture(t, Material), target = new THREE.RenderTarget(16, 16, {count: 2, type: THREE.HalfFloatType});
+  Object.assign(f.device.limits, {maxColorAttachments: 8, maxColorAttachmentBytesPerSample: 32});
+  t.after(() => target.dispose());
+  target.textures[0].name = 'output'; target.textures[1].name = 'normal';
+  f.renderer.setRenderTarget(target);
+  f.renderer.setMRT(N.mrt({output: N.diffuseColor, normal: N.vec4(N.normalView, N.roughness)}));
+  f.renderer.lighting.enabled = false;
+  f.material.color.setRGB(.125, .25, .5);
+  f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
+  const other = f.material.clone();
+  other.color.r = .375;
+  f.scene.add(new THREE.Mesh(f.object.geometry, other));
+  const check = async conversions => {
+    const start = f.device.snapshots.length, before = new THREE.Material().id;
+    f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
+    assert.equal(new THREE.Material().id - before - 1, conversions);
+    const draws = f.device.snapshots.slice(start).flat().filter(isSceneDraw);
+    assert.equal(draws.length, 2);
+    for (const red of [f.material.color.r, other.color.r]) assert.ok(draws.map(values).some(bytes =>
+      bytes.some((value, i) => value === red && bytes[i + 1] === .25 && bytes[i + 2] === .5)));
+    assert.equal(f.updates.length, 0);
+  };
+  await check(0);
+  other.color.r = .875; other.flatShading = true; other.needsUpdate = true;
+  await check(1);
+});
+
 test('compilation updates the scene environment once and later draws keep their source updates', async t => {
   const f = await fixture(t);
   await f.renderer.compileAsync(f.scene, f.camera);

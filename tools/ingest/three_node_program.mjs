@@ -114,7 +114,10 @@ const STANDARD_SLOTS = new Set(['metalnessNode', 'roughnessNode', 'envNode']);
 const PHYSICAL_SLOTS = new Set(['clearcoatNode', 'clearcoatRoughnessNode', 'clearcoatNormalNode',
   'sheenNode', 'sheenRoughnessNode', 'iridescenceNode', 'iridescenceIORNode', 'iridescenceThicknessNode',
   'anisotropyNode', 'retroreflectivityNode', 'iorNode', 'specularColorNode', 'specularIntensityNode',
-  'transmissionNode', 'thicknessNode', 'attenuationDistanceNode', 'attenuationColorNode', 'dispersionNode']);
+  'transmissionNode', 'thicknessNode', 'attenuationDistanceNode', 'attenuationColorNode', 'dispersionNode',
+  // MaterialX keeps these inputs alongside the anisotropy and base-color
+  // graphs that already apply them. Inspect both without applying them twice.
+  'anisotropyRotationNode', 'transmissionColorNode']);
 const SSS_SLOTS = new Set(['thicknessColorNode', 'thicknessDistortionNode', 'thicknessAmbientNode',
   'thicknessAttenuationNode', 'thicknessPowerNode', 'thicknessScaleNode']);
 const SHADOW_SLOTS = new Set(['castShadowPositionNode', 'castShadowNode', 'maskShadowNode',
@@ -289,11 +292,17 @@ export function hasThreeNativeTexture(material, matches, three) {
   return false;
 }
 
-// Only the original frozen API consumes a replay context synchronously.
+// Only the original frozen API consumes a draw context synchronously.
 // A wrapper may retain it, and a rebuilt effect keys its replacement by it.
 const effectRebuildsByOwner = new WeakMap();
-export function canReuseThreeBundleContext(programs, context) {
+export function canReuseThreeDrawContext(programs, context) {
   return effectRebuildsByOwner.get(programs)?.has(context) === false;
+}
+
+export function usesThreeSourceGeometryAndUniforms(programs, descriptor, geometry) {
+  const state = nodeStates.get(descriptor);
+  return state !== undefined && state.owner === programs && !state.retired &&
+    state.geometry === geometry && state.sourceGeometryAndUniforms;
 }
 
 export function createThreeNodePrograms({three, renderer, snapshotSharedUniform, shareInstanceAttributes = false,
@@ -1213,7 +1222,12 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       // validation of its owner, methods and hooks to inspectRendererContext.
       const node = materialDataProperty(renderer, 'contextNode');
       const data = node && Object.getOwnPropertyDescriptor(node, 'value')?.value;
-      if ((receiver || data && Object.hasOwn(data, 'renderPipeline') ||
+      // Basic panels share construction even under area lights. They do
+      // not sample the analytic lights, but their RenderObject key still
+      // distinguishes changes to the scene, geometry and material.
+      const basic = Object.getPrototypeOf(material) === three.MeshBasicMaterial.prototype &&
+        Object.getPrototypeOf(object) === three.Mesh.prototype;
+      if ((receiver || basic || data && Object.hasOwn(data, 'renderPipeline') ||
           selectedFogNode(context) || context.scene?.fog || hasLitShaderGetter(three, material) ||
           (materialDataProperty(material, 'wireframe') === true || materialDataProperty(material, 'lights') === false) &&
           litInputs(three, Object.getPrototypeOf(material))) &&
@@ -1230,10 +1244,12 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     }
     const map = material.envMap, node = material.envNode;
     if (map == null && node == null && context.scenePMREM === undefined) {
-      // The shadow path also shares a conversion across ordinary PBR
-      // receivers with the same source key. Transmission owns a frame copy.
+      // Unlit G-buffer draws still share the source material conversion,
+      // just like non-receivers in a shadow scene. The source key separates
+      // lighting, receiver state and MRT outputs.
       const prototype = Object.getPrototypeOf(material);
-      return context.sourceRenderContext !== undefined && materialDataProperty(object, 'receiveShadow') === true &&
+      return context.sourceRenderContext !== undefined &&
+        (context.nativeShadowScene || context.lightingEnabled === false || materialDataProperty(object, 'receiveShadow') === true) &&
         (prototype === three.MeshStandardMaterial.prototype ||
           prototype === three.MeshPhysicalMaterial.prototype && materialDataProperty(material, '_transmission') === 0);
     }
@@ -1941,6 +1957,14 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
           // A custom setup method decides whether an application-owned texture
           // participates. Validate consumed bindings after source construction.
           if (extension) continue;
+          // An authored vertex graph can fetch a prior framebuffer copy via
+          // the material (LensflareMesh uses occlusionMap). Keep the native
+          // texture owner's type, layout and lifetime checks.
+          if (prototype === three.NodeMaterial.prototype && value.isFramebufferTexture === true &&
+              materialDataProperty(material, 'vertexNode')?.isNode) {
+            inspectTexture(value);
+            continue;
+          }
           fail('TEXTURE', `Native node graph material texture ${key} is not admitted`);
         }
         if (integerTextureType(value))
@@ -2261,9 +2285,13 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     // Primitive extensions keep the source material builder and per-object
     // bindings. Sprite's built-in interleaved quad and ordinary point/line
     // streams use the same named-attribute histories as rigid meshes.
+    // Helpers inherit Line and update their own world matrix and color.
+    // Their ordinary LineBasicMaterial still uses the same line builder.
     const primitiveExtension = extension && primitiveExtensionPrototypes.includes(prototype) &&
-      [three.Sprite, three.Points, three.Line, three.LineSegments].some(Type =>
-        Type && Object.getPrototypeOf(object) === Type.prototype);
+      ([three.Sprite, three.Points, three.Line, three.LineSegments].some(Type =>
+        Type && Object.getPrototypeOf(object) === Type.prototype) ||
+        context.sourceRenderContext !== undefined && Object.getPrototypeOf(material) === three.LineBasicMaterial.prototype &&
+        object instanceof three.Line && !object.isLineLoop);
     // Named instance streams share source construction by geometry layout.
     // Each render object's ordinary geometry owner still selects and captures
     // its own attributes, including interleaved version/range history.
@@ -3024,7 +3052,9 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     // Leave accessor evaluation to admission at the new recording boundary.
     const contextSlot = record?.entry?.selectedMaps === emptyMapChannels && record.version !== material.version &&
       materialProperty(material, 'contextNode');
-    if ((!record || recheckSampled || recheckLights || contextSlot?.get || contextSlot?.value != null) &&
+    // compileAsync uses default dispatch even when a custom selector is
+    // installed. Recheck shared construction for the draw's explicit lights.
+    if ((!record || context.lightsNode || recheckSampled || recheckLights || contextSlot?.get || contextSlot?.value != null) &&
         !hasThreeCustomProgramCacheKey(three, material) && !materialExtension(material) && !customGeometrySetup(material)) {
       if (!record && !lazyGeometrySetup(material)) {
         // The per-object reuse path's only effect is the clipping update.
@@ -3886,6 +3916,11 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       vertex: shaders.vertex, fragment: shaders.fragment, colorCount, colorTypes,
       // Authored node inputs always force FULL before r186 consults geometry.
       observesObject: builder.observer?.hasNode === false,
+      // An application observer can retain or modify its render context.
+      builtinObserver: builder.observer?.hasNode === false &&
+        materialDataProperty(builder.material, 'setupObserver') === three.NodeMaterial.prototype.setupObserver &&
+        Object.getPrototypeOf(builder.observer) === three.NodeMaterialObserver?.prototype &&
+        !Object.hasOwn(builder.observer, 'needsRefresh'),
       ...(pmremNodes.length ? {usesPMREM: true} : {}),
       cameraIndex,
       ...primitiveLayout(object, primitiveMaterial),
@@ -4023,6 +4058,10 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       unshadowedLights: !!sharedBuilder && !sharedBuilder.shadowTargets && !selectedLighting &&
         !shadowGraphs.roots.size && !shadowGraphs.replacements.size &&
         lights.every(light => uniformLightColors.has(light) && builtLightClasses?.has(light)),
+      // A named attribute can acquire a generated stream after updateBefore.
+      // Only fixed layouts can establish the absence of extra draw inputs.
+      sourceGeometryAndUniforms: !construction?.namedGeometry && !generated.length && !descriptor.wireframe &&
+        !textureIndex && !textureNodes.length && !hasStorageBuffer && !storageNodes.length,
       sampledBindings: textureIndex, hasStorageBuffer, sceneKey, lightingEnabled: context.lightingEnabled,
       sharedBuilder, sharedDynamic: construction?.dynamic, sharedClippingKey: construction?.clippingKey,
       plainLitGraph, preparedPrototype,
@@ -4286,13 +4325,14 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     releaseFogResources(record);
     record.resources = resources; fogResourceRecords.add(record);
   }
-  function storeBundlePacket(state, record, packet, privateUniforms) {
+  function storeBundlePacket(state, record, packet, privatePacket) {
     const previous = record.ownedBundleGeometry, previousIndirect = record.ownedIndirect;
     // Source observer packets can survive a bundle re-recording. Keep their
     // geometry-time argument lease independently of each submitted draw lease.
     if (packet.indirect) packet.indirect.owner.retain(packet.indirect.lease);
     record.packet = packet; record.ownedBundleGeometry = packet.bundleGeometry ?? null;
-    record.privateUniforms = privateUniforms;
+    record.privateUniforms = privatePacket;
+    record.privateGeometry = privatePacket;
     record.ownedIndirect = packet.indirect;
     if (typeof record.ownedBundleGeometry?.release === 'function' || record.ownedIndirect) {
       record.leaseSet = state.bundleLeases ??= new Set();
@@ -4907,8 +4947,15 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     if (kind === three.RenderObjectRefreshType.FULL && emptyBundleBefore(state, record, context)) return;
     const replay = replayingBundle(record, context);
     if (kind === three.RenderObjectRefreshType.FULL) {
-      if (context.retained === true) retainedCapture(state, context);
-      else checkCapture(state, context, replay);
+      if (context.retained === true) {
+        // r186 enters NodeFrame per before node. Direct retained draws also
+        // have to check shared attributes and copy clipping planes, if any.
+        const {clippingContext, updateBeforeNodes} = state.builder;
+        if (record?.fog && state.pipelineSignature === null && !state.sharedBuilder?.materialProfile &&
+            !state.sharedAttributes.length && !clippingContext.unionPlanes.length &&
+            !clippingContext.intersectionPlanes.length && !updateBeforeNodes.length) return;
+        retainedCapture(state, context);
+      } else checkCapture(state, context, replay);
     }
     return withFrame(state, context, () => runBefore(state, replay, context));
   }
@@ -4916,7 +4963,10 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     const state = beginSelection(descriptor), record = bundleRecord(state, context), kind = bundleRefresh(record, context);
     const reuse = record && !record.fog && Object.hasOwn(context, 'reuseBundleUniforms') && context.reuseBundleUniforms === true;
     const share = !reuse && Object.hasOwn(context, 'shareUniformSnapshots') && context.shareUniformSnapshots === true;
-    if (reuse && kind === three.RenderObjectRefreshType.NONE && Object.isFrozen(record.packet.uniforms)) {
+    // Direct draws, like bundles, can borrow the immutable list only when
+    // both captures own the bytes. A frozen public list still has mutable elements.
+    if (kind === three.RenderObjectRefreshType.NONE && (reuse || (share && record?.privateUniforms)) &&
+        Object.isFrozen(record.packet.uniforms)) {
       // No node phase runs here. A prior SHARED draw can still have published
       // a new camera packet. Copy the list only where an immutable slice
       // changed, preserving the bytes of every already queued frame.
@@ -4933,8 +4983,18 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
         }
         uniforms[i] = packet;
       }
-      if (uniforms === previous.uniforms && previous.refreshType === kind) return previous;
-      return record.packet = {...previous, uniforms, refreshType: kind};
+      // Another draw may have uploaded shared attributes even on NONE.
+      // Direct observers must also publish any newly retained bindings.
+      const geometry = record.fog ? previous.bundleGeometry?.refreshUploaded() : null;
+      if (!geometry && uniforms === previous.uniforms && previous.refreshType === kind &&
+          (!record.fog || previous.fogResources === record.resources)) return previous;
+      const packet = {...previous, uniforms, refreshType: kind};
+      if (record.fog) packet.fogResources = record.resources;
+      if (geometry) {
+        packet.bundleGeometry = geometry;
+        storeBundlePacket(state, record, packet, share);
+      } else record.packet = packet;
+      return packet;
     }
     const replay = replayingBundle(record, context);
     if (kind !== three.RenderObjectRefreshType.FULL) return withFrame(state, context, () => {
@@ -4959,7 +5019,12 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
         ...(geometry ? {bundleGeometry: geometry} : {}),
         ...(record.fog ? {fogResources: record.resources} : {})};
       if (geometry) storeBundlePacket(state, record, packet, share);
-      else { record.packet = packet; record.privateUniforms = share; }
+      else {
+        record.packet = packet; record.privateUniforms = share;
+        // A shared refresh can expose the old hold, but cannot reclaim it
+        // merely by replacing the camera bytes.
+        record.privateGeometry &&= share;
+      }
       return packet;
     });
     const retained = context.retained === true;
@@ -4996,8 +5061,10 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       // subsequently mutates the source geometry. The scene owner owns the
       // geometry/lease snapshot; compilation and shared refresh never invoke it.
       // Move this observer's hold into the current capture. Nested updates
-      // cannot borrow or release it. A matching view keeps the same hold.
-      if (reuse && record.ownedBundleGeometry) {
+      // cannot borrow or release it. Direct draws may offer a hold only
+      // between private packets. Geometry capture still checks every input
+      // and accepts the hold only for the identical immutable view.
+      if ((reuse || (share && record?.fog && record.privateGeometry)) && record.ownedBundleGeometry) {
         held = record.ownedBundleGeometry;
         record.ownedBundleGeometry = null;
       }

@@ -500,15 +500,19 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
   const live = () => { if (disposed) fail('DISPOSED', 'Render target owner is disposed'); if (terminal) throw terminal; };
   // Storage may already be idle while a sampler scope or replica retirement
   // is still pending. These belong to the target owner, not to its storage.
-  let releaseLoss, stopWaits;
+  let releaseLoss, stopWaits, lostTargets;
   const stopped = new Promise(resolve => { stopWaits = resolve; });
   function stopOwner(error) {
     terminal ??= error;
     stopWaits(terminal);
     releaseLoss?.(); releaseLoss = null;
+    if (!disposed && !flipY) lostTargets = new Set();
     try { finishAll(allEntries(), retire); }
     finally {
-      for (const release of preloads.values()) release();
+      if (disposed || flipY) {
+        if (lostTargets) finishAll(lostTargets, detachSource);
+        for (const release of preloads.values()) release();
+      }
       pipelines.clear();
     }
   }
@@ -566,15 +570,26 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
   function endBorrow(entry) {
     if (entry.alive) collect(entry); else release(entry);
   }
-  function retire(entry) {
-    if (!entry.alive) return;
+  function detachSource(entry) {
+    lostTargets?.delete(entry);
     forgetSourceTextures(entry);
-    entry.alive = false;
-    entry.lifetime.abort(terminal ?? new ThreeRenderTargetError('STALE', 'Source render target disposed or replaced'));
-    if (!entry.dispatchWaits) entry.dispatchLifetime?.abort(entry.lifetime.signal.reason);
     entry.target.removeEventListener('dispose', entry.onDispose);
     for (const texture of entry.shape.textures) texture.removeEventListener('dispose', entry.onDispose);
     entry.shape.depthTexture?.removeEventListener('dispose', entry.onDispose);
+  }
+  function retire(entry) {
+    if (!entry.alive) return;
+    if (lostTargets && !disposed && entry.sourceTextures) {
+      // r186 device loss leaves Info and the source listeners intact. Keep
+      // their registration order without retaining the retired GPU generation.
+      const {target, shape: {textures, depthTexture}, sourceTextures, onDispose} = entry;
+      entry.sourceTextures = null;
+      entry.listener.entry = {target, shape: {textures, depthTexture}, sourceTextures, onDispose};
+      lostTargets.add(entry.listener.entry);
+    } else detachSource(entry);
+    entry.alive = false;
+    entry.lifetime.abort(terminal ?? new ThreeRenderTargetError('STALE', 'Source render target disposed or replaced'));
+    if (!entry.dispatchWaits) entry.dispatchLifetime?.abort(entry.lifetime.signal.reason);
     entry.shape.depthOwner?.removeEventListener('dispose', entry.onDepthOwnerDispose);
     if (entries.get(entry.target) === entry) entries.delete(entry.target);
     preserved.delete(entry); historyEntries.delete(entry);
@@ -612,7 +627,13 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     group.mipInitialized = true;
   }
   function retireHistory(group) { finishAll([...group.entries], retire); }
-  function sourceDisposed(entry, event) {
+  function sourceDisposed({entry}, event) {
+    if (!entry.alive) {
+      if (!entry.sourceTextures) return;
+      if (event.target === entry.target) detachSource(entry);
+      else if (entry.sourceTextures.memoryMap === info.memoryMap) info.destroyTexture(event.target);
+      return;
+    }
     // WebGLTextures.setupRenderTarget owns the color handles through the
     // framebuffer. It listens to target disposal, not color Texture.dispose().
     if (entry.webglImages && entry.shape.textures.includes(event?.target)) return;
@@ -630,6 +651,16 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       return;
     }
     if (event?.target === entry.target) depthInitialized.delete(entry.target);
+    // LightProbeGrid replaces its private images on a resolution change.
+    // Drop the public residency immediately, retaining the old generation
+    // only for accepted draws and their sampled-input leases.
+    if (entry.probeTarget && entry.references && event?.target === entry.target && entries.get(entry.target) === entry) {
+      detachSource(entry);
+      entries.delete(entry.target);
+      entry.sourceShape = entry.shape;
+      preserved.add(entry);
+      return;
+    }
     const resize = nativeResizes.get(entry.target);
     const volumeResize = resize?.dynamic && entry.shape.volume && positive(entry.target.depth);
     const matchesSize = resize && (resize.dynamic
@@ -878,7 +909,8 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       references: 0, programLeaseEpoch: 0, sourceShape: null, retirement: null, cubeInitialized: false, resolvePolicies: new Map(),
       cubeMipReady: !shape.webglCube || shape.mipLevelCount === 1 || shape.generateMipmaps || shape.authoredMipLevelCount === shape.mipLevelCount,
       dirty: true, copies: 0, colorSamples: new Map(), retiredSamples: new Set(), depthDirty: true, depthCopies: 0, depthSample: null, error: null, lifetime: new AbortController(), validation: Promise.resolve(), _wanted: new Map(), _dispatcher: null};
-    entry.onDispose = event => sourceDisposed(entry, event);
+    entry.listener = {entry};
+    entry.onDispose = sourceDisposed.bind(null, entry.listener);
     target.addEventListener('dispose', entry.onDispose);
     for (const texture of shape.textures) {
       knownColorAttachments.add(texture); texture.addEventListener('dispose', entry.onDispose);
@@ -1010,8 +1042,9 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
   // object callbacks. The source descriptors belong to this dispose epoch even
   // when the underlying WebGPU allocation outlives it for queued readers.
   function tracksSourceImages(shape) {
-    if (shape.cube) return !shape.webglCube && shape.colors.length === 1 && !shape.depthArray &&
-      !shape.depthTexture && shape.mipLevelCount === 1 && !shape.authoredMipLevelCount;
+    if (shape.cube) return !shape.webglCube && shape.colors.length === 1 &&
+      (!shape.depthArray || shape.depthTexture?.isCubeDepthTexture === true) &&
+      shape.mipLevelCount === 1 && !shape.authoredMipLevelCount;
     return !shape.volume && !shape.array && shape.colors.every(color =>
       !color.generateMipmaps && !color.authoredMipLevelCount && color.mipLevelCount === 1);
   }
@@ -1065,10 +1098,13 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       depth.renderTarget = target;
     }
     if (depth) {
-      depth.isArrayTexture = false;
+      // A CubeDepthTexture uses six GPU layers, but r186 initializes the
+      // public image array's own size independently of its six face records.
+      depth.isArrayTexture = shape.cube && (target.useArrayDepthTexture === true ||
+        target.multiview === true || depth.image.depth > 1);
       if (!sourceTextures) {
         depth.needsUpdate = true;
-        Object.assign(depth.image, {width, height, depth: 1});
+        Object.assign(depth.image, {width, height, depth: depth.isArrayTexture ? shape.layers : 1});
       }
       // The first sample count and every subsequent change invalidate depth.
       depth.needsUpdate = true;
@@ -1080,7 +1116,15 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     shape.sourceVersion = colors[0].sourceVersion;
     // CubeCamera initializes the color once for all six faces. Accept the
     // version published above without replacing this same image on face 1.
-    if (shape.cube) shape.key = colors[0].key = `${shape.historyKey}/${shape.sourceVersion}`;
+    if (shape.cube) {
+      const previousKey = shape.key;
+      shape.key = colors[0].key = `${shape.historyKey}/${shape.sourceVersion}`;
+      // setSize() may have left earlier faces queued against private storage.
+      // Advance only their expected public descriptor for this owned bump.
+      for (const prior of preserved) if (prior.target === target && prior.sourceShape.key === previousKey &&
+          sameColors(prior.sourceShape, shape) && prior.sourceShape.depthTexture === shape.depthTexture)
+        prior.sourceShape = shape;
+    }
     if (sourceTextures) { sourceTextures.samples = shape.sourceSamples; return; }
     // Info counts the source images once, independently of MSAA storage.
     const {memoryMap} = info;
@@ -1093,7 +1137,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       }
       info.createTexture(texture, size);
     }
-    if (depth) adopt(depth, width * height * (depth.type === three.UnsignedShortType ? 2 : 4));
+    if (depth) adopt(depth, depth.isCubeTexture ? undefined : width * height * (depth.type === three.UnsignedShortType ? 2 : 4));
     // r186 Info estimates the public cube texture (including its face-array
     // dimensions), independently of the six physical WebGPU layers.
     for (const color of colors) adopt(color.texture, shape.cube ? undefined : color.baseColorBytes);
@@ -1339,12 +1383,11 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     if (!native && shape.webglSampler &&
         ![three.NearestMipmapLinearFilter, three.LinearMipmapLinearFilter].includes(samplerState.minFilter))
       descriptor.maxAnisotropy = 1;
-    if (shape.cube && !shape.webglCube || native && (shape.volume || entry.historyGroup) ||
-        !flipY && (entry.shape.textures.length > 1 || !shape.cube && !shape.array && !shape.volume)) {
-      // Native source samplers retain explicit LOD access even for ordinary
-      // LinearFilter/NearestFilter; only their mip interpolation is nearest.
-      // WebGL cube replicas retain the source's base-only minification clamp.
-      descriptor.lodMaxClamp = shape.mipLevelCount - 1;
+    if (native || !flipY) {
+      // Native samples see every resident level, including array layers.
+      // For a single level, keep the WebGPU default so LOD can still select
+      // the min filter. Only the WebGL replica clamps non-mip filters to zero.
+      descriptor.lodMaxClamp = shape.mipLevelCount === 1 ? 32 : shape.mipLevelCount - 1;
       if ([three.NearestFilter, three.LinearFilter].includes(samplerState.minFilter)) {
         descriptor.mipmapFilter = 'nearest'; descriptor.maxAnisotropy = 1;
       }

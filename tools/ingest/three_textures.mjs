@@ -104,7 +104,7 @@ const MIP_SHADER=MIP_VERTEX+`
 // Match r186's triangle order and interpolated UVs on the native WebGPU path.
 // Dividing pixel centers by the target dimensions rounds differently on odd
 // extents, changing stored texels and every subsequent reduction that uses them.
-const NATIVE_MIP_SHADER=`
+export const NATIVE_MIP_SHADER=`
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var linearSampler: sampler;
 struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
@@ -804,7 +804,8 @@ function textureInspector(T,{
     const srgb=allocationColorSpace===undefined||allocationColorSpace===colorSpace?srgbColor:srgbTransfer(allocationColorSpace);
     // External video conversion rounds into the destination format. An sRGB
     // sampling view over linear storage cannot undo that earlier rounding.
-    const viewFormat=cubeDefault?'rgba8unorm':srgb&&srgbView?'rgba8unorm-srgb':baseFormat,
+    const requestedFormat=srgb&&srgbView?'rgba8unorm-srgb':baseFormat,
+      viewFormat=cubeDefault?'rgba8unorm':requestedFormat,
       format=nativeAllocation==='default'||(nativeMedia&&video)?viewFormat:baseFormat;
     const sampler=mapSampler(t,levels,controls,anisotropy,filterable);
     if(layered)sampler.addressModeW=wraps.get(wrapR);
@@ -818,7 +819,7 @@ function textureInspector(T,{
     const key=JSON.stringify([width,height,levels,format,viewFormat,storageSampler,t.flipY,premultiplyAlpha,alignment,generate&&!manual,manual,data,...(nativeAllocation==='default'?['native-default',viewDimension,layers]:layered?[viewDimension,layers,reservedMips]:cube?['cube']:video?['video']:[])]);
     return {source:t.source,width,height,levels,layers,cube,volume,array,layered,layerUpdates,viewDimension,video,videoReady,decoded,smallerFrame,nativeMedia:nativeMedia&&video,nativeAllocation,reservedMips,
       native2D:nativeMedia&&!layered&&!cube,native2DData:nativeMedia&&data&&!layered&&!cube,nativeUpload:nativePixels,fixedMap,
-      imagesPending,bytes,format,viewFormat,allocationColorSpace,sampler,key,data,images,uploads,manual,channels,bpc,
+      imagesPending,bytes,format,viewFormat,requestedFormat,allocationColorSpace,sampler,key,data,images,uploads,manual,channels,bpc,
       integral,packed,renderable:cubeDefault||renderable,sampleType:integral?kind.sampleType:filterable?'float':'unfilterable-float',
       nativeData:nativeMedia&&data,flipY:t.flipY,premultiplyAlpha,alignment};
   }
@@ -839,6 +840,7 @@ export function createGpuThreeTextures(device,{
   const describe=textureInspector(T,{maxTextureBytes,maxPixels,imageSnapshots,mediaSnapshots,nativeTargetDescriptors,nativeCube,nativeMedia,webglVersioning,minAnisotropy,features:device?.features??new Set(),float32Filterable:device?.features?.has?.('float32-filterable')===true,
     maxDimension:device?.limits?.maxTextureDimension2D??32768,maxDimension3D:device?.limits?.maxTextureDimension3D??1,maxLayers:device?.limits?.maxTextureArrayLayers??1});
   const records=new WeakMap(),residents=new Set(),sources=new Map(),pipelines=new Map(),samplers=new Map();
+  const defaults=new Map(),defaultSources=new WeakMap();
   let programs=webgpuMaps?new WeakMap():null;
   let textureBytes=0,disposed=false,terminal=null,busy=false,pending=Promise.resolve(),mipSampler=null,rejectStop,releaseDeviceLoss=null;
   const stopped=new Promise((_,reject)=>{rejectStop=reject;});stopped.catch(()=>{});
@@ -918,6 +920,7 @@ export function createGpuThreeTextures(device,{
     // applies them only to a private capture of an image or canvas.
     const d=describe(input?.view??t,options,!!input?.publication.ready,webgpuMaps);
     if(input)d.source=input.publication.source;
+    if(d.nativeAllocation==='default')d.source=defaultSources.get(t)??d.source;
     // WebGPU Textures.updateTexture versions each Texture independently.
     // Clones sharing a CPU Source may have different published pixels.
     if(d.fixedMap)d.key+='/'+t.id;
@@ -967,7 +970,7 @@ export function createGpuThreeTextures(device,{
       if(sources.get(a.source)?.size===0)sources.delete(a.source);}}
   function release(){releaseDeviceLoss?.();releaseDeviceLoss=null;for(const r of residents)drop(target(r),r);
     for(const variants of sources.values())for(const r of variants.values())if(!r.external)r.texture.destroy();
-    sources.clear();textureBytes=0;pipelines.clear();samplers.clear();programs=null;mipSampler=null;}
+    sources.clear();defaults.clear();textureBytes=0;pipelines.clear();samplers.clear();programs=null;mipSampler=null;}
   function stop(error){if(!terminal){terminal=error;release();rejectStop(error);}return terminal;}
   // Scope only owned GPU work. Source getters, range clearing and onUpdate
   // can issue their own GPU commands; their errors belong to the application.
@@ -1921,6 +1924,20 @@ export function createGpuThreeTextures(device,{
     finally{endBatch();}
   }
   const api=Object.freeze({prepare,update,binding,inspect,conditioningSource,
+    // WebGPUTextureUtils creates real default textures on first use, never
+    // during layout inspection. Even a byte cube is keyed by requested format.
+    // Keep private image/acknowledgement data on the captured descriptor.
+    bindDefault(t,shape,privateDestination){
+      live();
+      const key=(shape.cube?'cube:':'2d:')+(shape.requestedFormat??shape.viewFormat);
+      let texture=defaults.get(key);
+      if(!texture){
+        texture=shape.cube?new T.CubeTexture():new T.Texture();
+        texture.minFilter=texture.magFilter=T.NearestFilter;
+        defaults.set(key,texture);
+      }
+      if(!privateDestination)defaultSources.set(t,texture.source);
+    },
     // The sampled-input owner has retired the previous private descriptor.
     // Move only its exclusive storage. The next prepare must still upload
     // the new image and acknowledge the new descriptor's own callback.

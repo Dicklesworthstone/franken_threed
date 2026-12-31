@@ -149,6 +149,45 @@ for (const logarithmicDepthBuffer of [false, true]) for (const reversedDepthBuff
   });
 }
 
+test('extreme perspective keeps the source projection across split views without enabling fragment depth', async t => {
+  const {renderer, device, scene, camera, mesh} = fixture(t);
+  const phong = new T.MeshPhongMaterial();
+  t.after(() => phong.dispose());
+  const companion = new T.Mesh(mesh.geometry, phong);
+  scene.add(companion, new T.DirectionalLight());
+  await renderer.init();
+  camera.near = 1e-6; camera.far = 1e27;
+  camera.setViewOffset(128, 64, 0, 0, 64, 64);
+  renderer.render(scene, camera);
+  assert.equal(Math.fround(camera.projectionMatrix.elements[10]), -1);
+  camera.near = .1; camera.far = 100;
+  camera.setViewOffset(128, 64, 64, 0, 64, 64);
+  renderer.render(scene, camera); await drain(renderer);
+  const draws = nativeDraws(device);
+  assert.equal(draws.length, 4);
+  for (const {pipeline} of draws) {
+    assert.equal(pipeline.depthStencil.depthCompare, 'less-equal');
+    assert.doesNotMatch(pipeline.fragment.module.code, /@builtin\(\s*frag_depth\s*\)/);
+  }
+});
+
+test('a later extreme perspective does not reseed shared fixed geometry from unrequested CPU edits', async t => {
+  const {renderer, device, scene, camera, mesh} = fixture(t);
+  await renderer.init();
+  renderer.render(scene, camera); await drain(renderer);
+  const position = mesh.geometry.attributes.position, old = position.getX(0);
+  position.setX(0, .375);
+  const other = new T.Scene();
+  other.add(new T.Mesh(mesh.geometry, mesh.material));
+  camera.near = 1e-6; camera.far = 1e27; camera.updateProjectionMatrix();
+  renderer.render(other, camera); await drain(renderer);
+  renderer.render(scene, camera); await drain(renderer);
+  position.needsUpdate = true;
+  renderer.render(other, camera); await drain(renderer);
+  const x = draw => new DataView(draw.contents.get(draw.streams.get(0)).buffer).getFloat32(0, true);
+  assert.deepEqual(nativeDraws(device).map(x), [old, old, .375]);
+});
+
 test('logarithmic orthographic draws use source fragment depth and respect material depthNode overrides', async t => {
   const f = fixture(t, {logarithmicDepthBuffer: true});
   const camera = new T.OrthographicCamera(-1, 1, 1, -1, .25, 100); camera.position.z = 3;

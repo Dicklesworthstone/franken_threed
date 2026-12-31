@@ -2,7 +2,7 @@ import test from 'node:test';
 import {execFileSync} from 'node:child_process';
 import assert from 'node:assert/strict';
 import * as T from '../../upstream/three.js/build/three.webgpu.js';
-import {createThreeNodePrograms} from './three_node_program.mjs';
+import {createThreeNodePrograms, usesThreeSourceGeometryAndUniforms} from './three_node_program.mjs';
 import {createThreeNodeBundles} from './three_node_bundles.mjs';
 import {isRetiredBundleGeometry} from './three_node_bundle_geometry.mjs';
 import {captureThreeNodeScene} from './three_node_scene_capture.mjs';
@@ -645,6 +645,245 @@ test('direct scene capture callers still own independent uniform arrays', t => {
   assert.deepEqual(uniform(f.capture().draws[0], 'render'), original);
 });
 
+test('camera-only direct draws have no pending refresh for an empty set of bindings', t => {
+  const f = fixture(t), retained = [];
+  f.renderer.isWebGPURenderer = true;
+  directToonScene(f);
+  const programs = {...f.programs, retainFogResources(descriptor, context, resources) {
+    retained.push([context.object, resources]);
+    return f.programs.retainFogResources(descriptor, context, resources);
+  }};
+  const capture = () => f.capture({shareUniformSnapshots: true, getPrograms: () => programs}).draws;
+  const cold = capture(), prior = uniform(cold[0], 'render').slice();
+  assert.equal(retained.length, 2);
+  const empty = retained[0][1];
+  assert.ok(Object.isFrozen(empty) && Object.isFrozen(empty.textures));
+  retained.length = 0;
+  f.camera.position.y++;
+  const warm = capture();
+  assert.equal(retained.length, 0);
+  assert.notDeepEqual(uniform(warm[0], 'render'), prior);
+  assert.deepEqual(uniform(cold[0], 'render'), prior);
+  const moved = cold[1].object;
+  moved.position.x++;
+  capture();
+  assert.equal(retained.length, 1);
+  assert.equal(retained[0][0], moved);
+  assert.equal(retained[0][1], empty);
+});
+
+test('retained input selection belongs to one program and geometry, and expires on disposal or a new map', t => {
+  const f = fixture(t), calls = [];
+  f.renderer.isWebGPURenderer = true;
+  f.renderer.backend.utils = {getTextureSampleData: () => ({samples: 1, primarySamples: 1, isMSAA: false})};
+  const mesh = f.mesh(new T.MeshToonNodeMaterial(), f.scene);
+  mesh.onBeforeRender = () => {};
+  f.scene.add(new T.DirectionalLight());
+  const capture = options => f.capture({shareUniformSnapshots: true, ...options});
+  const cold = capture(), warm = capture(), program = cold.draws[0].binding.nodeProgram;
+  assert.equal(warm.draws[0].binding.nodeProgram, program);
+  assert.equal(warm.draws[0].binding.retained, true);
+  assert.equal(usesThreeSourceGeometryAndUniforms(f.programs, program, mesh.geometry), true);
+  assert.equal(usesThreeSourceGeometryAndUniforms(f.programs, program, new T.BoxGeometry()), false);
+  assert.equal(warm.bytes, program.uniformBytes);
+  assert.throws(() => capture({maxUniformBytes: warm.bytes - 1}), {code: 'THREE_NODE_PROGRAM_LIMIT'});
+  const wrapped = {...f.programs, get retainedHit() { return f.programs.retainedHit; }};
+  for (const key of ['geometry', 'sampledBindings', 'storage', 'vertexStorage', 'attributeBytes']) {
+    wrapped[key] = d => { calls.push(key); return f.programs[key](d); };
+  }
+  assert.equal(usesThreeSourceGeometryAndUniforms(wrapped, program, mesh.geometry), false);
+  capture({getPrograms: () => wrapped});
+  assert.deepEqual(calls, ['geometry', 'sampledBindings', 'storage', 'vertexStorage', 'attributeBytes']);
+  mesh.material.dispose();
+  assert.equal(usesThreeSourceGeometryAndUniforms(f.programs, program, mesh.geometry), false);
+  mesh.material.map = new T.DataTexture(new Uint8Array([255, 0, 0, 255]), 1, 1);
+  mesh.material.needsUpdate = true;
+  const owner = {captureDispatch: run => run(), captureBinding: b => ({texture: b.texture}), release() {}};
+  for (let i = 0; i < 2; i++) {
+    const [mapped] = capture({getTextures: () => owner}).draws;
+    assert.equal(usesThreeSourceGeometryAndUniforms(f.programs, mapped.binding.nodeProgram, mesh.geometry), false);
+    assert.equal(mapped.nodeTextures[0].lease.texture, mesh.material.map);
+  }
+});
+
+test('idle direct observers keep private uniform lists across uploads but detach for camera changes and public captures', t => {
+  const f = fixture(t);
+  f.renderer.isWebGPURenderer = true;
+  directToonScene(f);
+  const capture = (shareUniformSnapshots = true) => f.capture({shareUniformSnapshots}).draws;
+  const [first, second] = capture();
+  second.object.static = true;
+  const idle = capture()[1];
+  assert.ok(Object.isFrozen(idle.nodeUniforms));
+  assert.equal(idle.nodeUniforms, second.nodeUniforms);
+  assert.equal(capture()[1].nodeUniforms, idle.nodeUniforms);
+
+  const position = first.object.geometry.attributes.position;
+  position.setX(0, 17); position.needsUpdate = true;
+  const uploaded = capture()[1];
+  assert.equal(uploaded.nodeUniforms, idle.nodeUniforms);
+  assert.equal(uploaded.bundleGeometry.geometry.attributes.position.getX(0), 17);
+  assert.notEqual(idle.bundleGeometry.geometry.attributes.position.getX(0), 17);
+
+  const camera = uniform(idle, 'render').slice();
+  f.camera.position.y++;
+  const moved = capture()[1];
+  assert.notEqual(moved.nodeUniforms, idle.nodeUniforms);
+  assert.notDeepEqual(uniform(moved, 'render'), camera);
+  assert.deepEqual(uniform(idle, 'render'), camera);
+  assert.equal(uniform(moved, 'object'), uniform(idle, 'object'));
+  const external = capture(false)[1], resumed = capture()[1];
+  for (const draw of [moved, resumed]) {
+    assert.notEqual(draw.nodeUniforms, external.nodeUniforms);
+    assert.notEqual(uniform(draw, 'object'), uniform(external, 'object'));
+  }
+  assert.equal(capture()[1].nodeUniforms, resumed.nodeUniforms);
+});
+
+test('idle direct observers skip empty node phases without skipping object hooks or program wrappers', t => {
+  const f = fixture(t), phases = [], hooks = [];
+  f.renderer.isWebGPURenderer = true;
+  directToonScene(f);
+  const capture = (programs = f.programs) =>
+    f.capture({shareUniformSnapshots: true, getPrograms: () => programs}).draws;
+  const second = capture()[1].object;
+  second.onBeforeRender = () => hooks.push('before');
+  second.onAfterRender = () => hooks.push('after');
+  const {needsRefresh} = T.NodeMaterialObserver.prototype;
+  let idle = 0, writes = 0;
+  t.mock.method(T.NodeMaterialObserver.prototype, 'needsRefresh', function (object, frame) {
+    const kind = needsRefresh.call(this, object, frame);
+    if (object.object !== second || kind !== T.RenderObjectRefreshType.NONE) return kind;
+    idle++;
+    if (idle === 1) {
+      // Each node phase used to rebind the same render context after refresh.
+      let context = object.context;
+      Object.defineProperty(object, 'context', {get: () => context, set(value) { context = value; writes++; }});
+    }
+    return kind;
+  });
+  f.camera.position.y++;
+  const [shared, unchanged] = capture();
+  assert.equal(idle, 1);
+  assert.ok(writes <= 1, 'only packet capture may rebind the idle context');
+  assert.equal(uniform(shared, 'render'), uniform(unchanged, 'render'));
+  capture({...f.programs,
+    before(d, c) { if (c.object === second) phases.push('before'); return f.programs.before(d, c); },
+    after(d, c) { if (c.object === second) phases.push('after'); return f.programs.after(d, c); }});
+  assert.equal(idle, 2);
+  assert.deepEqual(phases, ['before', 'after']);
+  assert.deepEqual(hooks, ['before', 'after', 'before', 'after']);
+});
+
+test('moving retained direct draws enter the before frame only for actual node work', t => {
+  const f = fixture(t), calls = [], entered = [];
+  f.renderer.isWebGPURenderer = true;
+  directToonScene(f);
+  const live = f.mesh(new T.MeshToonNodeMaterial(), f.scene);
+  const color = live.material.colorNode = T.TSL.uniform(.5);
+  color.updateBeforeType = 'object';
+  color.updateBefore = frame => { calls.push(['before', frame.object]); };
+  color.onObjectUpdate(frame => { calls.push(['update', frame.object]); return .25; });
+  const draws = f.capture({shareUniformSnapshots: true}).draws;
+  for (const draw of draws) draw.object.position.x += .1;
+  calls.length = 0;
+  const frame = f.renderer._nodes.nodeFrame;
+  let object = frame.object, before = false;
+  Object.defineProperty(frame, 'object', {get: () => object, set(value) {
+    if (before && value?.isMesh) entered.push(value);
+    object = value;
+  }});
+  const programs = {...f.programs,
+    get retainedHit() { return f.programs.retainedHit; },
+    before(descriptor, context) {
+      before = true;
+      try { return f.programs.before(descriptor, context); } finally { before = false; }
+    }};
+  const moved = f.capture({shareUniformSnapshots: true, getPrograms: () => programs}).draws;
+  assert.deepEqual(calls, [['before', live], ['update', live]]);
+  assert.deepEqual(entered.map(mesh => mesh.id), [live.id]);
+  assert.notDeepEqual(uniform(moved[0], 'object'), uniform(draws[0], 'object'));
+});
+
+test('private direct observers share live dimensions until a resize, excluding custom observers and wrappers', t => {
+  const f = fixture(t), sizes = [];
+  f.renderer.isWebGPURenderer = true;
+  const canvas = f.renderer.domElement = {width: 512, height: 320};
+  directToonScene(f);
+  const {needsRefresh} = T.NodeMaterialObserver.prototype;
+  let resize = false;
+  t.mock.method(T.NodeMaterialObserver.prototype, 'needsRefresh', function (object, frame) {
+    sizes.push(object.context);
+    if (resize) canvas.height = 480;
+    return needsRefresh.call(this, object, frame);
+  });
+  const capture = (programs = f.programs) => {
+    sizes.length = 0;
+    f.capture({shareUniformSnapshots: true, getPrograms: () => programs});
+    return sizes.slice();
+  };
+  const [a, b] = capture();
+  assert.equal(a, b);
+  assert.ok(Object.isFrozen(a));
+  resize = true;
+  const [before, after] = capture();
+  assert.deepEqual(before, {width: 512, height: 320});
+  assert.deepEqual(after, {width: 512, height: 480});
+  const [one, two] = capture({...f.programs});
+  one.width = 1;
+  assert.equal(two.width, 512);
+  class Custom extends T.MeshToonNodeMaterial {
+    setupObserver(builder) {
+      const observer = super.setupObserver(builder), refresh = observer.needsRefresh;
+      observer.needsRefresh = function (object, frame) {
+        object.context.width = 7;
+        return refresh.call(this, object, frame);
+      };
+      return observer;
+    }
+  }
+  f.mesh(new Custom(), f.scene);
+  assert.deepEqual(capture().map(size => size.width).sort((x, y) => x - y), [7, 512, 512]);
+});
+
+test('direct draws isolate observer state, live node updates and contexts kept by a program wrapper', t => {
+  const f = fixture(t), geometry = new T.BoxGeometry(), updates = [];
+  const canvas = {width: 512, height: 320};
+  f.renderer.isWebGPURenderer = true;
+  f.renderer.domElement = canvas;
+  f.renderer.sortObjects = false;
+  f.scene.add(new T.DirectionalLight());
+  const a = f.mesh(new T.MeshToonNodeMaterial({color: 0xff0000}), f.scene, geometry);
+  const live = f.mesh(new T.MeshToonNodeMaterial(), f.scene, geometry);
+  live.material.colorNode = T.TSL.uniform(.25).onObjectUpdate(({object}) => {
+    updates.push(object); canvas.width += 10; return .5;
+  });
+  const b = f.mesh(new T.MeshToonNodeMaterial({color: 0x00ff00}), f.scene, geometry);
+  const capture = getPrograms => f.capture({shareUniformSnapshots: true, ...(getPrograms ? {getPrograms} : {})}).draws;
+  const cold = capture(), prior = cold.map(draw => uniform(draw, 'object').slice());
+  assert.deepEqual(cold.map(draw => draw.object), [a, live, b]);
+  b.position.x = 1;
+  const moved = capture();
+  assert.deepEqual(uniform(moved[0], 'object'), prior[0]);
+  assert.notDeepEqual(uniform(moved[2], 'object'), prior[2]);
+  const contexts = [];
+  const observe = Object.freeze({...f.programs, captureDraw(descriptor, context) {
+    contexts.push(context);
+    return f.programs.captureDraw(descriptor, context);
+  }});
+  const wrapped = capture(() => observe);
+  assert.equal(new Set(contexts).size, 3);
+  assert.deepEqual(contexts.map(context => context.object), [a, live, b]);
+  assert.deepEqual(contexts.map(context => context.renderContext?.width), [532, undefined, 542]);
+  assert.equal(contexts[1].primitiveRefresh, undefined);
+  assert.equal(contexts[1].fogRenderContext, undefined);
+  for (const [i, context] of contexts.entries()) {
+    assert.equal(context.indirectSource, wrapped[i]);
+    assert.deepEqual(uniform(cold[i], 'object'), prior[i]);
+  }
+  assert.deepEqual(updates, [live, live, live]);
+});
+
 test('shared Toon camera packets follow the binding, independently of local object refresh', t => {
   const f = fixture(t), geometry = new T.BoxGeometry();
   const light = new T.DirectionalLight();
@@ -930,11 +1169,71 @@ test('dynamic observers keep independent holds on unchanged geometry across fail
   f.release(changed); assert.equal(isRetiredBundleGeometry(holds[4].geometry), true);
 });
 
-test('a failed outer capture keeps the geometry selected by a reentrant refresh', t => {
-  const f = fixture(t), material = new T.MeshBasicNodeMaterial(), holds = [];
+test('direct Toon observers share one frame hold per immutable view but keep separate refresh holds', t => {
+  const f = fixture(t), holds = [];
+  f.renderer.isWebGPURenderer = true;
+  directToonScene(f);
+  const [left, right] = f.scene.children.filter(object => object.isMesh);
+  const programs = {...f.programs, captureDraw(...args) {
+    const packet = f.programs.captureDraw(...args);
+    holds.push(packet.bundleGeometry);
+    return packet;
+  }};
+  const capture = (shareUniformSnapshots = true) => {
+    left.position.x += .1; right.position.y += .1;
+    return f.capture({shareUniformSnapshots, getPrograms: () => programs});
+  };
+  const cold = capture(), moved = capture(), [a, b] = holds;
+  for (const frame of [cold, moved]) {
+    assert.equal(frame.bundleGeometries.length, 1);
+    assert.equal(frame.draws.length, 2);
+    for (const draw of frame.draws) assert.equal(draw.bundleGeometry, frame.bundleGeometries[0]);
+    assert.notEqual(frame.bundleGeometries[0], a); assert.notEqual(frame.bundleGeometries[0], b);
+  }
+  assert.notEqual(a, b); assert.equal(holds[2], a); assert.equal(holds[3], b);
+  assert.notEqual(cold.bundleGeometries[0], moved.bundleGeometries[0]);
+  assert.notDeepEqual(uniform(cold.draws[0], 'object'), uniform(moved.draws[0], 'object'));
+  const position = left.geometry.attributes.position, original = position.getX(0);
+  position.setX(0, 9); position.needsUpdate = true;
+  const changed = capture(), latest = holds[4].geometry;
+  assert.equal(changed.bundleGeometries.length, 1);
+  assert.equal(changed.bytes, moved.bytes + position.array.byteLength);
+  assert.equal(a.geometry.attributes.position.getX(0), original);
+  assert.equal(latest.attributes.position.getX(0), 9);
+  const external = capture(false);
+  left.static = true;
+  f.camera.position.y++;
+  const cameraOnly = f.capture({shareUniformSnapshots: true, getPrograms: () => programs});
+  left.static = false;
+  const resumed = capture();
+  assert.notEqual(holds[6], holds[4]);
+  assert.equal(holds[8], holds[6], 'camera refresh keeps the last geometry');
+  assert.notEqual(holds[10], holds[6], 'a uniform refresh cannot make an exposed geometry hold private');
+  f.release(cameraOnly);
+  f.bundles.dispose(); f.programs.dispose(); f.release(moved); f.release(external); f.release(resumed);
+  assert.equal(isRetiredBundleGeometry(a.geometry), false);
+  f.release(cold); assert.equal(isRetiredBundleGeometry(a.geometry), true);
+  assert.equal(isRetiredBundleGeometry(latest), false);
+  f.release(changed); assert.equal(isRetiredBundleGeometry(latest), true);
+});
+
+for (const direct of [false, true]) test('a failed outer capture keeps the geometry selected by a reentrant refresh' +
+  (direct ? ' on direct draws' : ''), t => {
+  const f = fixture(t), material = direct ? new T.MeshToonNodeMaterial() : new T.MeshBasicNodeMaterial(), holds = [];
   let interrupt, nested;
-  material.colorNode = T.TSL.uniform(.5).onObjectUpdate(() => { interrupt?.(); return .5; });
-  const mesh = f.mesh(material);
+  if (!direct) material.colorNode = T.TSL.uniform(.5).onObjectUpdate(() => { interrupt?.(); return .5; });
+  const mesh = f.mesh(material, direct ? f.scene : f.group);
+  if (direct) {
+    f.renderer.isWebGPURenderer = true;
+    f.scene.add(new T.DirectionalLight());
+    mesh.onBeforeRender = () => {};
+    mesh.frustumCulled = false;
+    const frame = f.renderer._nodes.nodeFrame, update = frame.updateNode;
+    frame.updateNode = function(node) {
+      if (this.object === mesh) interrupt?.();
+      return update.call(this, node);
+    };
+  }
   f.group.static = false;
   const programs = {...f.programs, captureDraw(...args) {
     const packet = f.programs.captureDraw(...args);
@@ -943,7 +1242,7 @@ test('a failed outer capture keeps the geometry selected by a reentrant refresh'
   }};
   const capture = () => {
     mesh.position.x++;
-    return f.capture({getPrograms: () => programs});
+    return f.capture({getPrograms: () => programs, shareUniformSnapshots: direct});
   };
   const first = capture();
   interrupt = () => {
@@ -1288,6 +1587,34 @@ async function gpuFixture(t, {camera: selectedCamera, classOptions} = {}) {
   return {renderer, device, scene, group, camera};
 }
 const gpuDraws = device => device.snapshots.flat().filter(draw => draw.pipeline.vertex.entryPoint === 'main');
+
+test('material variants share normalized geometry buffers until a new vertex upload', async t => {
+  const {renderer, device, scene, camera} = await gpuFixture(t);
+  const geometry = new T.PlaneGeometry();
+  const position = new T.Int16BufferAttribute(
+    Array.from(geometry.attributes.position.array, value => value * 32766), 3, true);
+  geometry.setAttribute('position', position);
+  t.after(() => geometry.dispose());
+  scene.add(new T.AmbientLight());
+  for (let i = 0; i < 6; i++) {
+    const material = new T.MeshPhysicalNodeMaterial();
+    material.roughnessNode = T.TSL.float((i + 1) / 8);
+    t.after(() => material.dispose());
+    scene.add(new T.Mesh(geometry, material));
+  }
+  renderer.render(scene, camera);
+  position.setX(0, -.25); position.needsUpdate = true;
+  renderer.render(scene, camera);
+  await renderer.waitForGPU();
+  const draws = gpuDraws(device); assert.equal(draws.length, 12);
+  for (const start of [0, 6]) {
+    for (const draw of draws.slice(start + 1, start + 6)) {
+      for (const [slot, buffer] of draws[start].streams) assert.equal(draw.streams.get(slot), buffer);
+    }
+  }
+  const contents = draw => [...draw.streams.values()].map(buffer => draw.contents.get(buffer));
+  assert.notDeepEqual(contents(draws[0]), contents(draws[6]));
+});
 
 for (const Material of [T.MeshToonNodeMaterial, T.MeshStandardNodeMaterial, T.MeshPhysicalNodeMaterial])
 test(`${Material.name} bundles select a material context on recording and keep its live uniforms`, async t => {

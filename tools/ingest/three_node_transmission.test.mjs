@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from '../../upstream/three.js/build/three.webgpu.js';
+import {applyStandardSurface} from '../../upstream/three.js/examples/jsm/loaders/materialx/MaterialXSurfaceMappings.js';
 import {createThreeNodePrograms} from './three_node_program.mjs';
 const N = THREE.TSL;
 
@@ -125,6 +126,25 @@ test('physical volume node overrides retain source material accessors and live u
   const second = f.programs.captureDraw(descriptor, {...f.context, renderId: 2});
   for (const value of [.9375, .6875, 5.25, .3125]) assert.ok(values(second).includes(value));
   assert.deepEqual(first.uniforms, saved); assert.equal(f.copies.length, 2);
+});
+
+test('MaterialX standard surface keeps rotation and transmission tint in the pinned physical graph', t => {
+  const f = fixture(t, THREE.MeshPhysicalNodeMaterial, {});
+  const rotation = N.uniform(.3125), tint = N.uniform(new THREE.Color(.1875, .5625, .6875));
+  applyStandardSurface(f.material, {specular_anisotropy: N.float(.5), specular_rotation: rotation,
+    transmission: N.float(.75), transmission_color: tint});
+  assert.equal(f.material.anisotropyRotationNode, rotation);
+  assert.equal(f.material.transmissionColorNode, tint);
+  assert.equal(f.material.side, THREE.DoubleSide);
+  f.material.side = THREE.FrontSide; // one of the two variants captured by the renderer
+  const descriptor = f.compile(); sourceGraph(f, descriptor);
+  const first = f.programs.captureDraw(descriptor, f.context);
+  for (const value of [.3125, .1875, .5625, .6875]) assert.ok(values(first).includes(value));
+  rotation.value = .4375; tint.value.g = .8125;
+  assert.equal(f.compile(), descriptor);
+  const second = f.programs.captureDraw(descriptor, {...f.context, renderId: 2});
+  assert.ok(values(second).includes(.4375) && values(second).includes(.8125));
+  assert.ok(values(first).includes(.3125) && values(first).includes(.5625));
 });
 
 test('transmission source snapshots deduplicate shared front and back copies at RENDER frequency', t => {

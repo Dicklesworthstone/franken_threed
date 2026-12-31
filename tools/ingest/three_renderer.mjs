@@ -167,6 +167,10 @@ function requiresSourceParameters(parameters, selectors) {
   return false;
 }
 
+// A custom onDeviceLost handler and an explicit device.destroy() both bypass
+// the source's _isDeviceLost flag. Neither disposes the public textures.
+const lostTextureInfo = new WeakSet();
+
 /** One native device observer per renderer, independent of canvas sessions.
  * Keep the source's event-handler slot and payloads. A disposed owner must not
  * remain reachable from the device's non-removable lost Promise continuation. */
@@ -177,6 +181,7 @@ function observeRendererDevice(renderer, device) {
   const release = device.lost?.then && subscribeGpuDeviceLoss(device.lost, info => {
     const current = owner;
     if (!current) return;
+    lostTextureInfo.add(current.info);
     current.info.f3d.computeLoss = current._computeLoss();
     if (info.reason === 'destroyed') return;
     current.onDeviceLost({api: 'WebGPU', message: info.message || 'Unknown reason',
@@ -379,10 +384,10 @@ class Animation {
       if (this.#tick !== tick || renderer._disposed) return;
       this._requestId = null;
       // Wait for accepted draws and image kernels to submit before admitting
-      // another user update. A PMREM bake triggered between frames is input
-      // to the next draw and remains ahead of it in the submission FIFO.
+      // another user update. Offscreen lighting bakes triggered between
+      // frames remain ahead of the next draw in the submission FIFO.
       if (!initial && this._animationLoop !== null && renderer._drain && renderer._pending.some(request =>
-        request.animationBarrier === true || !request.transfer && !request.readback && !request.pmremBake)) {
+        request.animationBarrier === true || !request.transfer && !request.readback && !request.lightingBake)) {
         renderer._drain.then(schedule, schedule);
         return;
       }
@@ -1144,7 +1149,12 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         Object.assign(this.xr, {_cameraL, _cameraR, _cameras: [_cameraL, _cameraR], _cameraXR,
           getCamera() { return this._cameraXR; }});
       }
-      const nativeGeometries = new Map();
+      const nativeGeometries = new Map(), trackedTextures = new Set();
+      // Keep the source disposal order when a lost device retires the upload,
+      // storage, depth and framebuffer owners before Texture.dispose().
+      const releaseLostImage = ({target}) => {
+        if (lostTextureInfo.has(this.info) && trackedTextures.has(target)) this.info.destroyTexture(target);
+      };
       let disposedGeometries = new WeakSet(), wireframeIndices = new WeakMap();
       const releaseGeometry = ({target}) => {
         const record = nativeGeometries.get(target);
@@ -1254,6 +1264,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         destroyTexture(texture) {
           const size = this.memoryMap.get(texture);
           if (!this.memoryMap.delete(texture)) return;
+          if (trackedTextures.delete(texture)) texture.removeEventListener('dispose', releaseLostImage);
           this.memory.textures--;
           this.memory.texturesSize -= size;
           this.memory.total -= size;
@@ -1263,10 +1274,12 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         _trackTexture(texture, owner, size) {
           if (this.memoryMap.has(texture)) return;
           this.createTexture(texture, size);
+          trackedTextures.add(texture);
+          texture.addEventListener('dispose', releaseLostImage);
           owner.memoryMap = this.memoryMap;
         },
         _releaseTexture(texture, owner) {
-          if (owner.memoryMap === this.memoryMap) this.destroyTexture(texture);
+          if (owner.memoryMap === this.memoryMap && !lostTextureInfo.has(this)) this.destroyTexture(texture);
           owner.memoryMap = null;
         },
         _createBuffer(buffer, type, size) {
@@ -1329,6 +1342,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           this.reset();
           for (const geometry of nativeGeometries.keys()) geometry.removeEventListener('dispose', releaseGeometry);
           nativeGeometries.clear();
+          for (const texture of trackedTextures) texture.removeEventListener('dispose', releaseLostImage);
+          trackedTextures.clear();
           disposedGeometries = new WeakSet();
           wireframeIndices = new WeakMap();
           this.calls = this.render.calls = this.compute.calls = 0;
@@ -3094,7 +3109,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       // Classify only the helper's own operations while it holds the target.
       if (!this._shaderEncodedOutput && capture && target &&
           (target === capture.target || target === capture.generator._pingPongRenderTarget)) {
-        request.pmremBake = capture.scene
+        request.lightingBake = capture.scene
           ? !!clearOnly || scene === capture.scene || scene === capture.generator._backgroundBox
           : capture.generator._lodMeshes.includes(scene);
       }
@@ -3968,7 +3983,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         if (request.pmremInput?.owner.preparation([request.pmremInput.lease])) return this._defer(request);
         if (request.snapshot?.preparation?.()) return this._defer(request);
         if (request.materialFrame?.shadowFrame?.preparation()) return this._defer(request);
-        if (captured?.textureOwner?.preparation(captured.textureUses)) return this._defer(request);
+        if (captured?.textureOwner?.preparation(captured.textureUses, true)) return this._defer(request);
         this._submit(request);
         trackCanvasOutput(this, request, false);
         request.materialFrame?.instanceFrame?.publishLod(); request.materialFrame?.shadowFrame?.publish(); this._releaseRequest(request);
@@ -4538,6 +4553,19 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         this._enqueue(request);
       } catch (error) { this._releaseRequest(request); throw error; }
     }
+    _finishProbeBake(first, scene, cube, quad, batch, atlas, shadowStates) {
+      const shadows = new Set(shadowStates.map(({shadow}) => shadow.map));
+      for (let i = first; i < this._pending.length; i++) {
+        const request = this._pending[i], target = request.sourceTarget;
+        if (target === cube && request.scene === scene ||
+            (target === batch || target === atlas) && request.scene === quad) {
+          request.destination.probeTarget = true;
+          request.lightingBake = true;
+        } else if (target && shadows.has(target) && (request.clearOnly || request.scene === scene)) {
+          request.lightingBake = true;
+        }
+      }
+    }
     _enqueue(request) {
       // A later clear is NOT a license to discard an earlier target write,
       // source callback or readback. All destinations share this submission FIFO.
@@ -4834,7 +4862,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         if (captured?.compileAttributes && request.compilation && !request.compilation.frameAdvanced) {
           this._nodes.nodeFrame.update(); request.compilation.frameAdvanced = true;
         }
-        const textureReady = captured?.textureOwner?.preparation(captured.textureUses);
+        const textureReady = captured?.textureOwner?.preparation(captured.textureUses, true);
         if (textureReady) await textureReady;
         const inputs = request?.materialFrame?.dataMaps;
         if (inputs) for (const {publication} of inputs.values()) {

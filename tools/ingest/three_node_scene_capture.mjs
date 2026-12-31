@@ -5,7 +5,8 @@
  */
 import {hasThreeNodeProgram, hasThreeNativeMedia, hasThreeNativeTexture, hasThreeNativeMaterialExtension,
   threeNativeMaterialExtensionKey, hasThreeCustomProgramCacheKey, hasInactiveMapGetter, hasLitShaderGetter,
-  selectedThreeLightColorNode, canReuseThreeBundleContext, ThreeNodeProgramError} from './three_node_program.mjs';
+  selectedThreeLightColorNode, canReuseThreeDrawContext, usesThreeSourceGeometryAndUniforms,
+  ThreeNodeProgramError} from './three_node_program.mjs';
 import {getThreeNativeShadowPass, withThreeShadowMaterial, captureThreeShadowMaterialState,
   withThreeNativeCapture, markThreeNativeDrawCaptured, withThreeNativeObjectHooks} from './three_node_shadows.mjs';
 import {inspectThreeLightingContext, inspectThreeNativeCamera, hasThreeHighPrecisionContext} from './three_node_passes.mjs';
@@ -23,6 +24,8 @@ import {inspectThreeDeformation, ThreeDeformationError} from './three_deformatio
 const fail = (code, message) => { throw new ThreeNodeProgramError(code, message); };
 // Only an empty list owns no leases and can be shared across draws and frames.
 const NO_RESOURCES = Object.freeze([]);
+const EMPTY_DRAW_BINDINGS = Object.freeze({textures: NO_RESOURCES, storage: NO_RESOURCES,
+  vertexStorage: NO_RESOURCES, indirect: null, textureOwner: null, storageOwner: null});
 const NO_CHILDREN = Object.freeze([]);
 const mapResources = (list, capture) => list.length ? Object.freeze(list.map(capture)) : NO_RESOURCES;
 const integer = value => Number.isSafeInteger(value) && value >= 0;
@@ -811,9 +814,19 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     three.ColorManagement.workingColorSpace !== three.LinearSRGBColorSpace;
   let nativeCompanionScene = false, roomBackground = false;
   if (bundles && renderer && !shadowPass) {
-    nativeCompanionScene = nativeSceneHistory.get(renderer)?.has(renderRoot) === true ||
-      nativeWorkingColorSpace ||
-      freshOrdinaryShadowScene(three, renderRoot, camera, renderer, activeObjects, preferFixedVisualPipeline);
+    // When perspective Z rounds to -1, small differences in the order of
+    // vertex transforms can decide depth ties. Keep r186's shader (including
+    // ordinary depth) unless a legacy upload lacks a transferable history.
+    nativeCompanionScene = nativeSceneHistory.get(renderer)?.has(renderRoot) === true || nativeWorkingColorSpace;
+    if (!nativeCompanionScene && !nativeDepthScene && renderer.isWebGPURenderer &&
+        !renderer._shaderEncodedOutput && !renderer.xr?.isPresenting &&
+        Object.getPrototypeOf(camera) === three.PerspectiveCamera.prototype) {
+      const elements = dataProperty(dataProperty(camera, 'projectionMatrix'), 'elements');
+      const z = dataProperty(elements, 10);
+      nativeCompanionScene = typeof z === 'number' && Math.fround(z) === -1 &&
+        !hookCandidates.some(object => sharesAttributes(object, fixedAttributeHistory));
+    }
+    nativeCompanionScene ||= freshOrdinaryShadowScene(three, renderRoot, camera, renderer, activeObjects, preferFixedVisualPipeline);
     let native = bundleSelections.some(selection => selection.warm && selection.entry.draws.length > 0), fixed = false;
     // The renderer's own sharp panorama draws before the room. It has no
     // authored node update that can change a companion. Keep this one draw
@@ -1433,7 +1446,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const frameStamp = {frameId: frame.frameId, time: frame.time, deltaTime: frame.deltaTime,
     renderId};
   let programs = null;
-  const context = {scene: root, selectedFogNode, selectedEnvironmentNode: environmentNode, camera, nativeAuthoredScene, fixedEdges,
+  const context = {scene: root, selectedFogNode, selectedEnvironmentNode: environmentNode, camera, nativeAuthoredScene, nativeShadowScene, fixedEdges,
     lights: Object.freeze([]), colorAttachmentCount: destination?.textures.length ?? 1,
     sampledFromFixed: fixedLighting ? sampledTextureMaterialHistory.get(renderer) : undefined,
     studioMesh: fixedLighting && preferFixedVisualPipeline && nativeSampledTextureScene ? supportsEnvironment : null,
@@ -1683,8 +1696,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           if (!retained) environmentMaterialHistory.set(renderer, retained = new WeakSet());
           retained.add(binding.material);
         }
-        // Retain generated streams while this accepted render waits for submit.
-        binding.programGeometry = programs.geometry?.(binding.nodeProgram) ?? binding.geometry;
+        // Cold draws still resolve live material maps. On a retained layout
+        // one owner check can answer all four geometry and resource queries.
+        const uniformOnly = binding.retained && usesThreeSourceGeometryAndUniforms(programs, descriptor, binding.geometry);
+        binding.programGeometry = uniformOnly ? binding.geometry : programs.geometry?.(descriptor) ?? binding.geometry;
         binding.raster = raster(binding.material, {mrt, textures: destination?.textures ?? null,
           topology: binding.nodeProgram.topology ?? (binding.nodeProgram.wireframe ? 'lines' : 'triangles')});
         // Bundle raster state is recorded once. A version change builds a
@@ -1693,10 +1708,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         if (shadowPass) binding.shadowState = Object.freeze(captureThreeShadowMaterialState(binding.material));
         // A compile-only selection needs the layout, not the live UV matrix.
         // Resolve texture references when preparing the actual binding.
-        binding.sampled = !uniforms && programs.sampledBindings
-          ? programs.sampledBindings(binding.nodeProgram) : selectTextures(binding);
+        binding.sampled = uniformOnly ? 0 : !uniforms && programs.sampledBindings
+          ? programs.sampledBindings(descriptor) : selectTextures(binding);
         Object.freeze(binding);
-        if (programs.storage(binding.nodeProgram).length || programs.vertexStorage?.(binding.nodeProgram).length ||
+        if (!uniformOnly && (programs.storage(descriptor).length || programs.vertexStorage?.(descriptor).length) ||
             binding.geometry.indirect != null && !binding.object.isBatchedMesh) {
           if (typeof getStorage !== 'function') fail('SOURCE', 'Native storage graphs require the renderer storage owner');
           storageOwner ??= storageInputs();
@@ -1853,25 +1868,29 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     const {object, geometry} = this.indirectSource;
     return captureIndirectUpload(object, geometry);
   }
-  let idleBundleContext = null;
-  const captureDraw = draw => {
+  let idleBundleContext = null, idleDirectContext = null, directSizes;
+  const retainCopy = marker => {
+    if (!textureOwner) {
+      if (typeof getTextures !== 'function') fail('SOURCE', 'Framebuffer copies require the renderer texture owner');
+      textureOwner = textureInputs();
+    }
+    textureUses.push(marker.lease);
+  };
+  const captureDraw = (draw, copies = null) => {
     // RenderObject receives the geometry's current range before this physical
     // pass's node lifecycle. A preceding pass may replace the range object.
     const range = draw.bundleWarm ? null : draw.geometry.drawRange;
-    let copies = null;
     const recordCopy = marker => {
-      if (!textureOwner) {
-        if (typeof getTextures !== 'function') fail('SOURCE', 'Framebuffer copies require the renderer texture owner');
-        textureOwner = textureInputs();
-      }
-      textureUses.push(marker.lease); (copies ??= []).push(marker);
+      retainCopy(marker); (copies ??= []).push(marker);
     };
     const run = () => {
       // r186's ordinary nodes compose view and world in the shader. Only
       // requested CPU matrix nodes write the public fields, at node update.
-      const updateContext = (draw.bundleWarm ? idleBundleContext : null) ??
+      const direct = !draw.nodeBundle;
+      const updateContext = (draw.bundleWarm ? idleBundleContext : direct ? idleDirectContext : null) ??
         {...frameContext, captureVertexAttribute, captureGeometry};
       if (draw.bundleWarm) idleBundleContext = null;
+      else if (direct) idleDirectContext = null;
       updateContext.scene = draw.bundleScene ?? root;
       updateContext.object = draw.object;
       updateContext.material = draw.material;
@@ -1909,7 +1928,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         // object may still refer to an earlier size after a resize.
         const width = destination?.width ?? renderer.domElement?.width ?? 1;
         const height = destination?.height ?? renderer.domElement?.height ?? 1;
-        const token = updateContext.bundleToken;
+        // Only the private program API and built-in observer consume a
+        // read-only pair. Wrappers keep their own mutable size per draw.
+        const token = updateContext.bundleToken ?? (shareUniformSnapshots === true && draw.binding.nodeProgram.builtinObserver &&
+          (directSizes ??= canReuseThreeDrawContext(programs, updateContext) && {dimensions: null}));
         if (token && (token.dimensions?.width !== width || token.dimensions.height !== height))
           token.dimensions = Object.freeze({width, height});
         updateContext.renderContext = token ? token.dimensions : {width, height};
@@ -1923,14 +1945,19 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       // ShadowNode recursively renders here. Keep the complete source before
       // sequence outside this draw's resource transaction, without hoisting it
       // ahead of the preceding draw or replaying false-returning callbacks.
-      const unchanged = draw.bundleWarm && updateContext.refreshType === three.RenderObjectRefreshType.NONE;
+      // NONE has no node phases. Direct draws still capture shared uploads,
+      // run object hooks and update Info. A wrapper can observe both calls.
+      const unchanged = updateContext.refreshType === three.RenderObjectRefreshType.NONE &&
+        (draw.bundleWarm || direct && shareUniformSnapshots === true && draw.binding.nodeProgram.builtinObserver &&
+          canReuseThreeDrawContext(programs, updateContext));
       if (!unchanged) {
         updateContext.indirectSource = draw;
         updateContext.captureIndirect = captureIndirect;
       }
       const beforeDone = !unchanged && typeof programs.before === 'function';
       if (beforeDone) programs.before(draw.binding.nodeProgram, updateContext);
-      const privateReplay = unchanged || (draw.bundleWarm && canReuseThreeBundleContext(programs, updateContext));
+      const privateReplay = draw.bundleWarm && (unchanged || canReuseThreeDrawContext(programs, updateContext));
+      let deferredRefresh = false;
       const capture = () => {
       markThreeNativeDrawCaptured(renderer, true);
       const vertexStart = vertexStorageUses.length;
@@ -1950,8 +1977,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           !sameBundleBindings(draw.bundleGeometry.geometry, captured.bundleGeometry.geometry);
         const source = keepBindings ? draw.bundleGeometry : captured.bundleGeometry;
         if (keepBindings) draw.nodeSharedGeometry = true;
-        const shared = draw.nodeBundle && captured.refreshType !== undefined &&
-          vertexStorageUses.length === vertexStart && !draw.nodeVertexStorage?.length;
+        // Both direct and bundled observers own their packet's lease. Only
+        // those leases can share a separate frame hold on the same view.
+        const shared = captured.refreshType !== undefined && vertexStorageUses.length === vertexStart &&
+          !draw.nodeVertexStorage?.length && !captured.fogResources?.vertexStorage?.length;
         let lease = shared && frameGeometry.get(source.geometry);
         if (!lease) {
           lease = captured.refreshType !== undefined ? source.retain() : source;
@@ -2006,7 +2035,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       const reuseResources = draw.bundleWarm && captured.refreshType !== three.RenderObjectRefreshType.FULL;
       if (captured.fogResources) {
         const resources = captured.fogResources;
-        sharedFogResources.push({resources, descriptor: draw.binding.nodeProgram, context: updateContext});
+        // No later write can reach an empty selection. Keep all real leases
+        // until the last FULL upload has been observed at the end of the pass.
+        if (resources !== EMPTY_DRAW_BINDINGS) {
+          deferredRefresh = true;
+          sharedFogResources.push({resources, descriptor: draw.binding.nodeProgram, context: updateContext});
+        }
         textureOwner ??= resources.textureOwner; storageOwner ??= resources.storageOwner;
         draw.nodeTextures = resources.textures; draw.nodeStorage = resources.storage;
         draw.nodeVertexStorage = resources.vertexStorage;
@@ -2178,10 +2212,13 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         if (proof) recordBuffer(proof.attribute, proof.identity);
         else if (captured.storage[index]) recordBuffer(captured.storage[index].attribute);
       }
-      if (updateContext.fogRenderContext !== undefined && !captured.fogResources)
-        programs.retainFogResources(draw.binding.nodeProgram, updateContext, Object.freeze({
+      if (updateContext.fogRenderContext !== undefined && !captured.fogResources) {
+        const empty = !textureOwner && !storageOwner && draw.nodeTextures === NO_RESOURCES &&
+          draw.nodeStorage === NO_RESOURCES && draw.nodeVertexStorage === NO_RESOURCES && !draw.nodeIndirect;
+        programs.retainFogResources(draw.binding.nodeProgram, updateContext, empty ? EMPTY_DRAW_BINDINGS : Object.freeze({
           textures: draw.nodeTextures, storage: draw.nodeStorage, vertexStorage: draw.nodeVertexStorage,
           indirect: draw.nodeIndirect, textureOwner, storageOwner}));
+      }
       if (batchDraws === null && capturedDraws.length >= maxDraws)
         fail('LIMIT', 'Native source draw list exceeds its capacity');
       // WebGPUBackend.draw selects views after node/binding updates, before
@@ -2283,12 +2320,18 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       const captureStorage = () => storageOwner ? storageOwner.captureDispatch(capture) : capture();
       if (textureOwner) textureOwner.captureDispatch(captureStorage);
       else captureStorage();
-      // NONE ran no node hooks. Return other private contexts only after
-      // the final update and resource capture, never across nested draws.
-      if (privateReplay) {
+      // NONE ran no node hooks. Return other private contexts only after the
+      // final update. A deferred texture refresh still needs its own selection.
+      if (privateReplay || (direct && !deferredRefresh && canReuseThreeDrawContext(programs, updateContext))) {
         updateContext.refreshType = updateContext.beforeDone = undefined;
         if (!unchanged) updateContext.indirectSource = updateContext.captureIndirect = undefined;
-        idleBundleContext = updateContext;
+        if (privateReplay) idleBundleContext = updateContext;
+        else {
+          // The next object may have no observer. The observer itself keeps
+          // its accepted dimensions, independent of this temporary context.
+          updateContext.fogRenderContext = updateContext.renderContext = updateContext.primitiveRefresh = undefined;
+          idleDirectContext = updateContext;
+        }
       }
     };
     if (withFramebufferCopies) withFramebufferCopies(recordCopy, run);
@@ -2306,18 +2349,27 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     const captureSource = (draw, transmissionBack = false) => {
       const previous = renderer._handleObjectFunction;
       const selectedClipping = customRenderObject ? liveThreeNodeClipping(draw.binding.clippingContext) : draw.binding.clippingContext;
+      const directHook = !shadowPass && !customRenderObject && !draw.nodeBundle && hookedObjects.has(draw.object);
+      let hookCopies = null;
       renderer._handleObjectFunction = (object, material, scene, selectedCamera, selectedLights, group, clippingContext, passId = null) =>
         withThreeNativeObjectHooks(renderer, () => {
-          if (object !== draw.object || scene !== root || selectedCamera !== camera || group !== draw.sourceGroup)
+          // LensflareMesh calls renderObject on detached, unlit quads with
+          // its own geometry. Each call owns its mesh, material and uniforms.
+          const nested = object !== draw.object;
+          if (scene !== root || selectedCamera !== camera || group !== draw.sourceGroup ||
+              nested && !(directHook && group === null && clippingContext === null && object instanceof three.Mesh &&
+                object.parent === null && object.geometry === draw.geometry && !object.isInstancedMesh &&
+                !object.isBatchedMesh && !object.isSkinnedMesh && material instanceof three.NodeMaterial &&
+                material.lights === false && material.lightsNode === null && material.fog === false))
             fail('HOOK', 'An object callback changed its source draw selection');
           if (customRenderObject && (selectedLights !== lightsNode || clippingContext !== selectedClipping))
             fail('HOOK', 'Custom object dispatch must retain the selected lights and clipping contexts');
           // Hooks receive the projected geometry, but each physical source
           // draw reads object.geometry after those hooks and preceding passes.
           const geometry = uniforms ? inspectGeometry(object) : draw.geometry;
-          const binding = {...draw.binding, geometry, material, nodeProgram: null, raster: null, passId,
-            ...(lightsNode ? {lights: captureLights()} : {}),
-            clippingContext: customRenderObject && clippingContext ? snapshotThreeNodeClipping(clippingContext) :
+          const binding = {...draw.binding, object, geometry, material, nodeProgram: null, raster: null, passId,
+            ...(nested ? {lights: NO_RESOURCES} : lightsNode ? {lights: captureLights()} : {}),
+            clippingContext: nested ? null : customRenderObject && clippingContext ? snapshotThreeNodeClipping(clippingContext) :
               clippingContext ?? draw.binding.clippingContext,
             ...(shadowPass ? {original: draw.sourceMaterial, shadowSide: material.side} : {colorSide: material.side}),
             ...(draw.nodeBundle ? {bundleToken: bundles.token(draw.bundleSelection.entry, object, material, passId)} : {})};
@@ -2329,19 +2381,34 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
             deferredCompilation ||= material.geometryNode != null || nativeMaterialExtension(material);
             deferredHookBindings.push(binding); preparationBindings.push(binding); return;
           }
-          const current = {...draw, geometry, material, binding, hookCapture: true, transmissionBack};
+          const current = {...draw, object, geometry, material, binding, hookCapture: true, transmissionBack,
+            ...(nested ? {sourceMaterial: material, colorBindings: [binding]} : {})};
           prepareBatchBindings(current, [binding]);
-          captureDraw(current);
+          const before = hookCopies; hookCopies = null;
+          captureDraw(current, before);
         }, false);
+      const dispatch = () => withThreeNativeObjectHooks(renderer, () => {
+        if (customRenderObject) customRenderObject.call(renderer, draw.object, root, camera, draw.geometry,
+          draw.sourceMaterial, draw.sourceGroup, lightsNode, selectedClipping, transmissionBack ? 'backSide' : null);
+        else if (shadowPass) shadowPass.renderObject(draw.object, root, camera, draw.geometry,
+          draw.sourceMaterial, draw.sourceGroup, lightsNode, draw.binding.clippingContext, transmissionBack ? 'backSide' : null);
+        else three.Renderer.prototype.renderObject.call(renderer, draw.object, root, camera, draw.geometry,
+          draw.sourceMaterial, draw.sourceGroup, lightsNode, draw.binding.clippingContext, transmissionBack ? 'backSide' : null);
+      });
       try {
-        withThreeNativeObjectHooks(renderer, () => {
-          if (customRenderObject) customRenderObject.call(renderer, draw.object, root, camera, draw.geometry,
-            draw.sourceMaterial, draw.sourceGroup, lightsNode, selectedClipping, transmissionBack ? 'backSide' : null);
-          else if (shadowPass) shadowPass.renderObject(draw.object, root, camera, draw.geometry,
-            draw.sourceMaterial, draw.sourceGroup, lightsNode, draw.binding.clippingContext, transmissionBack ? 'backSide' : null);
-          else three.Renderer.prototype.renderObject.call(renderer, draw.object, root, camera, draw.geometry,
-            draw.sourceMaterial, draw.sourceGroup, lightsNode, draw.binding.clippingContext, transmissionBack ? 'backSide' : null);
-        });
+        if (!directHook || !uniforms || !withFramebufferCopies) return dispatch();
+        // An object hook can copy before, between or after nested draws.
+        // Node updates retain their own inner recorder for each physical draw.
+        const first = capturedDraws.length;
+        withFramebufferCopies(marker => {
+          retainCopy(marker); (hookCopies ??= []).push(marker);
+        }, dispatch);
+        if (hookCopies) {
+          if (capturedDraws.length === first) fail('HOOK', 'A framebuffer copy needs an active source draw');
+          const last = capturedDraws.at(-1);
+          capturedDraws[capturedDraws.length - 1] = Object.freeze({...last,
+            nodeFramebufferAfterCopies: Object.freeze([...last.nodeFramebufferAfterCopies, ...hookCopies])});
+        }
       } finally { renderer._handleObjectFunction = previous; }
     };
     if (!shadowPass) {
@@ -2708,7 +2775,9 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   }
   return Object.freeze({...fixedRoom, objects, materialArrays, excludedObjects, visibility, nativeLights, replayLights, bundleObjects, sceneHierarchy, capturedHierarchy: hierarchy,
     get bundleGeometries() { return Object.freeze(bundleGeometries.slice()); },
-    sortObjects, sortCaptured: customSort && uniforms, sceneEnvironmentNode, sceneFogNode, occlusionRequested, phases: Object.freeze(phases),
+    // The projected list was sorted before hooks expanded it. A second sort
+    // by the detached objects' IDs would move their copies past the parent.
+    sortObjects, sortCaptured: (customSort || nativeHooks) && uniforms, sceneEnvironmentNode, sceneFogNode, occlusionRequested, phases: Object.freeze(phases),
     get bindings() { return preparedBindings ?? acceptedBindings; }, draws: Object.freeze(capturedDraws), countedNativeDraws, bytes, visualSelection: finishVisualSelection(), background: backgroundMesh !== null,
     prepareAttributes(privateOutput) { for (const step of preparationSteps(false, null, privateOutput)) { /* no node updates */ } },
     ...(nodeCompilation ? {async compileAttributes(prepare, progress, pause) {

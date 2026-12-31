@@ -16,6 +16,12 @@ const pipelineFields = new Set(['renderPipeline', 'renderPipelineState',
   'onBeforePipelineCallbacks', 'onAfterPipelineCallbacks', 'toneMapping', 'outputColorSpace']);
 let lightingHookSerial = 0;
 
+function lightingHookId(value) {
+  let id = lightingHooks.get(value);
+  if (id === undefined) lightingHooks.set(value, id = ++lightingHookSerial);
+  return id;
+}
+
 /** Observe one source DirectRenderPipeline generation, without rebuilding its
  * closure from live pipeline settings. Those settings can change while accepted
  * draws still reference an older context. The callable output hook has the same
@@ -95,11 +101,9 @@ export function inspectThreeLightingContext(three, context, code = 'GRAPH', matr
   let seen, signature;
   let hasHooks = false, hasMatrices = false;
   for (let node = context; node !== null;) {
-    const source = three.ContextNode?.prototype;
-    if (!source || Object.getPrototypeOf(node) !== source || seen && (seen.has(node) || seen.size >= 64) ||
-        node.getFlowContextData !== source.getFlowContextData ||
-        node.traverse !== three.Node.prototype.traverse || node.getChildren !== three.Node.prototype.getChildren ||
-        node._getChildren !== three.Node.prototype._getChildren)
+    const source = Object.getPrototypeOf(node), overrides = source === three.OverrideContextNode?.prototype;
+    if (!source || !overrides && source !== three.ContextNode?.prototype ||
+        seen && (seen.has(node) || seen.size >= 64))
       fail('Native lighting contexts require a bounded chain of pinned ContextNode values', code);
     // Check all own keys (including symbols and non-enumerable fields) without
     // constructing a descriptor table for every object using this context.
@@ -113,9 +117,15 @@ export function inspectThreeLightingContext(three, context, code = 'GRAPH', matr
       else if (key === 'node') child = descriptor.value;
     }
     const prototype = data && Object.getPrototypeOf(data);
+    if (node.getFlowContextData !== source.getFlowContextData ||
+        node.traverse !== three.Node.prototype.traverse || node.getChildren !== three.Node.prototype.getChildren ||
+        node._getChildren !== three.Node.prototype._getChildren)
+      fail('Native lighting contexts require the pinned ContextNode traversal', code);
     if (!data || prototype !== Object.prototype && prototype !== null ||
         child !== null && child?.isContextNode !== true)
       fail('Native lighting contexts require source data properties and ContextNode children', code);
+    if (overrides && (node.isOverrideContextNode !== true || !Object.hasOwn(data, 'overrideNodes')))
+      fail('Native node overrides require the source context and its override map', code);
     if (child !== null) (seen ??= new Set()).add(node);
     const directFields = Object.hasOwn(data, 'renderPipeline')
       ? inspectDirectPipelineContext(three, node, data, child, renderer, code, inspectPipelineState) : null;
@@ -125,6 +135,23 @@ export function inspectThreeLightingContext(three, context, code = 'GRAPH', matr
       if (!('value' in descriptor))
         fail('Native context fields require ordinary data properties', code);
       if (directFields?.has(key)) continue;
+      if (overrides && key === 'overrideNodes') {
+        // The source merges maps in traversal order and suppresses recursive
+        // overrides with null. Only the builder may call the replacements.
+        const map = descriptor.value, entries = [];
+        if (!map || Object.getPrototypeOf(map) !== Map.prototype || Object.hasOwn(map, 'entries'))
+          fail('Native node overrides require an ordinary Map', code);
+        let iterator;
+        try { iterator = Map.prototype.entries.call(map); }
+        catch { fail('Native node overrides require an ordinary Map', code); }
+        for (const [target, hook] of iterator) {
+          if (!(target instanceof three.Node) || hook !== null && typeof hook !== 'function')
+            fail('Native node overrides require node targets and source callbacks or null', code);
+          if (hook) onContextHook?.();
+          entries.push([lightingHookId(target), hook && lightingHookId(hook)]);
+        }
+        hooks.push([key, entries]); hasHooks = true; continue;
+      }
       if (key === 'forceUVContext' && typeof descriptor.value === 'boolean' ||
           ['getUV', 'getTextureLevel', 'getShadow', 'getOutput'].includes(key) && descriptor.value === null) {
         hooks.push([key, descriptor.value]); hasHooks = true; continue;
@@ -139,9 +166,7 @@ export function inspectThreeLightingContext(three, context, code = 'GRAPH', matr
       if (!['getAO', 'getGI', 'getUV', 'getTextureLevel', 'getShadow', 'getOutput'].includes(key) || typeof descriptor.value !== 'function')
         fail('Native contexts admit source high-precision matrices, lighting, texture UV/level and output hooks, with a boolean forceUVContext', code);
       onContextHook?.();
-      let id = lightingHooks.get(descriptor.value);
-      if (id === undefined) lightingHooks.set(descriptor.value, id = ++lightingHookSerial);
-      hooks.push([key, id]); hasHooks = true;
+      hooks.push([key, lightingHookId(descriptor.value)]); hasHooks = true;
     }
     // The source traverses every public node field. Extra child graphs could
     // contribute a context not represented by this finite chain's cache key.

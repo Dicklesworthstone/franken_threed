@@ -1,43 +1,13 @@
 /** Production graph preparation and storage residency with a recording device.
  * Source objects and the builder are structural fixtures, not a WGSL compiler.
- * Unrelated graph contexts, copy planning and float-only mip generation fail
- * loudly if entered. No fixture replaces the two production modules under test.
+ * Use the production graph dependencies and the pinned namespace for classes
+ * outside the recording fixture.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {register} from 'node:module';
-
-const unexpected = `const unexpected = () => { throw new Error('Unexpected non-integer graphics dependency'); };`;
-const contexts = {
-  'three_node_program.mjs': {
-    './three_node_attributes.mjs': `${unexpected}
-      export const createThreeNodeAttributes = () => ({dispose() {}, register: unexpected, capture: unexpected, validate: unexpected});`,
-    './three_node_shadows.mjs': `${unexpected}
-      export const registerThreeNativeShadow = unexpected, updateThreeNativeShadow = unexpected;`,
-    './three_node_passes.mjs': `${unexpected}
-      export const inspectThreePipelineContext = () => null, inspectThreeMRT = () => null;
-      export const inspectThreeNativePass = unexpected, updateThreeNativePass = unexpected;`,
-    './three_node_clipping.mjs': `
-      export const inspectThreeNodeClipping = () => '0/0';
-      export const updateThreeNodeClipping = () => {};`,
-  },
-  'three_storage_textures.mjs': {
-    './gpu_storage_array_mips.mjs': `${unexpected} export const submitStorageArrayMips = unexpected;`,
-    './gpu_storage_volume_mips.mjs': `${unexpected} export const submitStorageVolumeMips = unexpected;`,
-    './three_texture_copy_plan.mjs': `${unexpected} export const inspectStorageTextureCopy = unexpected;`,
-  },
-};
-register('data:text/javascript,' + encodeURIComponent(`
-  const contexts = ${JSON.stringify(contexts)};
-  export async function resolve(specifier, context, next) {
-    const parent = context.parentURL && new URL(context.parentURL).pathname.split('/').pop();
-    const source = contexts[parent]?.[specifier];
-    if (source) return {url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true};
-    return next(specifier, context);
-  }
-`), import.meta.url);
-const {createThreeNodePrograms} = await import('./three_node_program.mjs');
-const {createThreeStorageTextures} = await import('./three_storage_textures.mjs');
+import * as T from '../../upstream/three.js/build/three.webgpu.js';
+import {createThreeNodePrograms} from './three_node_program.mjs';
+import {createThreeStorageTextures} from './three_storage_textures.mjs';
 
 let serial = 0;
 class Events {
@@ -80,6 +50,7 @@ class Texture3DNode extends TextureNode {
 }
 class Material extends Events {
   constructor() { super(); Object.assign(this, {isMaterial: true, version: 0, lights: false, fog: false, alphaToCoverage: false}); }
+  get alphaTest() { return this._alphaTest ?? 0; }
   onBeforeCompile() {}
   onBeforeRender() {}
   customProgramCacheKey() { return 'fixture'; }
@@ -90,7 +61,7 @@ class NodeMaterial extends Material {
 }
 class MeshBasicNodeMaterial extends NodeMaterial { constructor() { super(); this.isMeshBasicNodeMaterial = true; } }
 class BufferGeometry extends Events { constructor() { super(); this.id = ++serial; this.attributes = {}; this.morphAttributes = {}; } }
-class Mesh { constructor(geometry, material) { this.geometry = geometry; this.material = material; } }
+class Mesh extends Events { constructor(geometry, material) { super(); this.geometry = geometry; this.material = material; } }
 class WGSLNodeBuilder {
   constructor(object, renderer) { Object.assign(this, {object, renderer, context: {}}); }
   build() {
@@ -113,7 +84,7 @@ class WGSLNodeBuilder {
   getBindings() { return this.bindings; }
   getAttributesArray() { return []; }
 }
-const THREE = {REVISION: '186', Texture, StorageTexture, StorageArrayTexture, Storage3DTexture, Texture3DNode,
+const THREE = {...T, Texture, StorageTexture, StorageArrayTexture, Storage3DTexture, Texture3DNode,
   Node, TextureNode, Material, NodeMaterial, MeshBasicNodeMaterial, BufferGeometry, Mesh, WGSLNodeBuilder,
   TSL: {lights: () => new Node()},
   UnsignedByteType: 'u8', HalfFloatType: 'f16', FloatType: 'f32', IntType: 'i32', UnsignedIntType: 'u32',
@@ -126,7 +97,7 @@ const THREE = {REVISION: '186', Texture, StorageTexture, StorageArrayTexture, St
 };
 for (const name of ['MeshToonNodeMaterial', 'MeshLambertNodeMaterial', 'MeshPhongNodeMaterial', 'MeshStandardNodeMaterial', 'MeshPhysicalNodeMaterial', 'ShadowNodeMaterial'])
   THREE[name] = class extends NodeMaterial {};
-for (const name of ['MeshBasicMaterial', 'MeshToonMaterial', 'MeshLambertMaterial', 'MeshPhongMaterial', 'MeshStandardMaterial', 'MeshPhysicalMaterial', 'ShadowMaterial'])
+for (const name of ['MeshBasicMaterial', 'MeshToonMaterial', 'MeshLambertMaterial', 'MeshPhongMaterial', 'MeshStandardMaterial', 'ShadowMaterial'])
   THREE[name] = class extends Material {};
 for (const name of ['AmbientLight', 'AmbientLightNode', 'DirectionalLight', 'DirectionalLightNode', 'HemisphereLight', 'HemisphereLightNode',
   'PointLight', 'PointLightNode', 'SpotLight', 'SpotLightNode', 'LightProbe', 'LightProbeNode', 'RectAreaLight', 'RectAreaLightNode',

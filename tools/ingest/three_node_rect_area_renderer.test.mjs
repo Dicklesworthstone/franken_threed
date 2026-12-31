@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from '../../upstream/three.js/build/three.webgpu.js';
-import {RectAreaLightTexturesLib} from './fixtures/three_rect_area_light.mjs';
+import {RectAreaLightHelper, RectAreaLightTexturesLib} from './fixtures/three_rect_area_light.mjs';
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 const ltc = RectAreaLightTexturesLib.init();
@@ -47,6 +47,39 @@ test('ordinary Standard area lighting submits exact source LTC bytes through the
       Buffer.from(source.image.data.buffer, source.image.data.byteOffset, source.image.data.byteLength).equals(Buffer.from(upload.bytes))));
   }
   assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('pinned area helpers share the line and panel builders but retain their own colors', async t => {
+  const f = await fixture(t), other = f.light.clone();
+  other.position.x = -1; other.color.r = .75;
+  const helpers = [f.light, other].map(light => new RectAreaLightHelper(light));
+  t.after(() => helpers.forEach(helper => helper.dispose()));
+  f.scene.add(other, helpers[0]);
+  f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
+  f.scene.add(helpers[1]);
+  const check = async conversions => {
+    const before = new THREE.Material().id, start = f.device.snapshots.length;
+    f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
+    assert.equal(new THREE.Material().id - before - 1, conversions);
+    const draws = f.device.snapshots.slice(start).flat().filter(draw => !isArea(draw) && [5, 6].includes(draw.args[0]));
+    assert.equal(draws.length, 4);
+    for (const helper of helpers) {
+      const {r, g, b} = helper.material.color;
+      const matching = draws.filter(draw => {
+        // Both helpers can share a buffer. Inspect only this draw's object slice.
+        const {group, offsets} = draw.groups.get(1), {buffer, offset, size} = group.entries[0].resource;
+        const bytes = draw.contents.get(buffer), start = (offset ?? 0) + (offsets[0] ?? 0);
+        const data = new Float32Array(bytes.buffer, bytes.byteOffset + start, size / 4);
+        return data.some((value, i) => value === r && data[i + 1] === g && data[i + 2] === b);
+      });
+      assert.deepEqual(matching.map(draw => draw.pipeline.primitive.topology).sort(), ['line-strip', 'triangle-list']);
+    }
+  };
+  await check(0);
+  other.color.r = .875; other.rotation.y = .5;
+  await check(0);
+  helpers[1].material.transparent = true; helpers[1].material.needsUpdate = true;
+  await check(1);
 });
 
 test('queued area-light dimensions and radiance stay independent and removal returns to fixed rendering', async t => {

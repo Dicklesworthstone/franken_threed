@@ -26,6 +26,7 @@
  * See THREE_SCENE.md for the supported source and preparation contract.
  */
 import {createGpuAnimationRenderer} from './animation_render.mjs';
+import {deferCanvasClear} from './gpu_canvas.mjs';
 import {scopedGpuOperation, waitForGpuWork} from './gpu_device_loss.mjs';
 import {createSurfaceBackdrop} from './visual_preset.mjs';
 import {dracoOcclusion, hasDracoOcclusion, useDracoOcclusion} from './asset_gi_bake.mjs';
@@ -4565,6 +4566,11 @@ export async function createGpuThreeScene(device,scene,{
         item.material.side=three.FrontSide;item.material.needsUpdate=true;
         item.material.side=three.DoubleSide;
       }
+      // No background pass, copy or callback prefix may consume history
+      // before the draw whose final attachment descriptor proves the clear.
+      if(renderOptions.glRows&&phase==='all'&&!continueScene&&!boundary.started&&!drawCallbacksRan&&
+          !backgroundFrame&&!arrayViews&&!framebufferCopies.length&&!batchHistory?.updates.size&&clearPolicy.loadOp==='clear')
+        deferCanvasClear(options.framebuffer);
       const prepared=preparedFrame();
       // Snapshot daylight before encoding so the material and the camera
       // see the same sky, including on an asynchronous first presentation.

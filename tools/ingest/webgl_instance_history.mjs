@@ -7,7 +7,7 @@ import {firstChangedWord, liveUploadArray} from './gpu_buffer_geometry.mjs';
 export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAttributes = 512, geometry = false} = {}) {
   let histories = new WeakMap();
   const privateAttributes = new WeakMap(), privateGeometries = new WeakMap(), untrackedAttributes = new WeakSet(), privateRetirements = new WeakMap();
-  let bytes = 0, revision = 0, submissions = 0, deferredReleases = [];
+  let bytes = 0, revision = 0, submissions = 0, submissionId = 0, deferredReleases = [];
   // Like WebGLAttributes, keep the last accepted image as long as its source
   // can return. The byte ledger must not keep discarded source arrays alive.
   const charges = new Set(), byOwner = new WeakMap();
@@ -383,7 +383,12 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
       for (const callback of [...callbacks]) callback();
     },
     deferPrivateRelease(callback) { if (submissions) deferredReleases.push(callback); else callback(); },
+    // Nested renders can read the same geometry. Their draws remain live
+    // until the outermost submission, even after the nested call returns.
+    get submissionId() { return submissionId; },
+    canReplaceBeforeDraw(lastRead) { return submissions === 1 && lastRead !== submissionId; },
     beginPrivateSubmission() {
+      if (!submissions) submissionId++;
       submissions++; let finished = false;
       return () => {
         if (finished) return; finished = true;

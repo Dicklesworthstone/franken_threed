@@ -1672,9 +1672,15 @@ test('WebGL animation preserves procedural updates across cold preparation and r
     assert.equal(pass.group.entries[0].resource.attachment, history, 'reuse bounded history storage');
     assert.match(pass.pipeline.fragment.module.code, /textureDimensions\(source\)\.y\) - 1 - i32\(position\.y\)/);
   }
-  assert.equal(device.passes.filter(pass => pass.desc.colorAttachments[0]?.clearValue?.[3] === 0 &&
-    pass.desc.depthStencilAttachment?.depthClearValue === 1 && pass.draws.length === 0).length, 2,
-  'default non-preserved animation starts each callback with fresh color and depth');
+  const scenePasses = device.passes.filter(pass => pass.desc.colorAttachments[0]?.view.attachment === history);
+  assert.equal(scenePasses.length, 2, 'one pass per callback, without a preceding empty initialization');
+  for (const {desc, draws} of scenePasses) {
+    assert.ok(draws.length);
+    assert.equal(desc.colorAttachments[0].loadOp, 'clear');
+    assert.deepEqual(desc.colorAttachments[0].clearValue, {r: 0, g: 0, b: 0, a: 1});
+    assert.equal(desc.depthStencilAttachment.depthLoadOp, 'clear');
+    assert.equal(desc.depthStencilAttachment.depthClearValue, 1);
+  }
   renderer.setAnimationLoop(null); assert.equal(host.scheduled.size, 0);
 });
 

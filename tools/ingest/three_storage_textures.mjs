@@ -4,6 +4,7 @@
  * the GPU; ordinary material bindings sample the same allocation. */
 import {submitStorageArrayMips} from './gpu_storage_array_mips.mjs';
 import {submitStorageVolumeMips} from './gpu_storage_volume_mips.mjs';
+import {NATIVE_MIP_SHADER} from './three_textures.mjs';
 import {inspectStorageTextureCopy} from './three_texture_copy_plan.mjs';
 import {scopedGpuOperation, subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
 
@@ -73,9 +74,9 @@ export function inspectThreeStorageTexture(texture, three) {
 
 function samplerOf(texture, three, shape, device) {
   const filters = new Map([[three.NearestFilter, 'nearest'], [three.LinearFilter, 'linear']]);
-  const minFilters = new Map([[three.NearestFilter, ['nearest', 'nearest', false]], [three.LinearFilter, ['linear', 'nearest', false]],
-    [three.NearestMipmapNearestFilter, ['nearest', 'nearest', true]], [three.NearestMipmapLinearFilter, ['nearest', 'linear', true]],
-    [three.LinearMipmapNearestFilter, ['linear', 'nearest', true]], [three.LinearMipmapLinearFilter, ['linear', 'linear', true]]]);
+  const minFilters = new Map([[three.NearestFilter, ['nearest', 'nearest']], [three.LinearFilter, ['linear', 'nearest']],
+    [three.NearestMipmapNearestFilter, ['nearest', 'nearest']], [three.NearestMipmapLinearFilter, ['nearest', 'linear']],
+    [three.LinearMipmapNearestFilter, ['linear', 'nearest']], [three.LinearMipmapLinearFilter, ['linear', 'linear']]]);
   const wraps = new Map([[three.ClampToEdgeWrapping, 'clamp-to-edge'], [three.RepeatWrapping, 'repeat'], [three.MirroredRepeatWrapping, 'mirror-repeat']]);
   const magFilter = filters.get(texture.magFilter), min = minFilters.get(texture.minFilter);
   const addressModeU = wraps.get(texture.wrapS), addressModeV = wraps.get(texture.wrapT);
@@ -83,13 +84,15 @@ function samplerOf(texture, three, shape, device) {
   if (shape.viewDimension === '3d' && !addressModeW) fail('SAMPLER', 'Expected source volume wrapR');
   if (!magFilter || !min || !addressModeU || !addressModeV || !Number.isFinite(texture.anisotropy) || texture.anisotropy < 1 || texture.compareFunction != null)
     fail('SAMPLER', 'Expected ordinary source texture filters and wrapping');
-  const [minFilter, mipmapFilter, useMips] = min;
+  const [minFilter, mipmapFilter] = min;
   const filtering = magFilter === 'linear' || minFilter === 'linear' || mipmapFilter === 'linear';
   if (shape.integerType && filtering) fail('SAMPLER', 'Integer texture bindings require nearest, non-filtering samplers');
   if (shape.float32 && filtering && !device?.features?.has?.('float32-filterable'))
     fail('SAMPLER', 'Linear float32 sampling requires float32-filterable; use nearest filters');
   return {magFilter, minFilter, mipmapFilter, addressModeU, addressModeV, ...(addressModeW ? {addressModeW} : {}),
-    lodMaxClamp: useMips ? shape.mipLevelCount - 1 : 0,
+    // r186 uses the nearest mip for LinearFilter and NearestFilter too.
+    // The sampled texture view determines which levels actually exist.
+    lodMinClamp: 0, lodMaxClamp: 32,
     maxAnisotropy: magFilter === 'linear' && minFilter === 'linear' && mipmapFilter === 'linear' ? Math.min(16, Math.floor(texture.anisotropy)) : 1};
 }
 
@@ -350,18 +353,26 @@ export function createThreeStorageTextures(three, {getDevice, signal = null, inf
       entry.mipsDirty = false; return;
     }
     checked(d => {
-      let pipeline = mipPipelines.get(entry.shape.format);
-      if (!pipeline) {
-        const module = d.createShaderModule({label: 'f3d-storage-mips', code: MIPS});
-        const bgl = d.createBindGroupLayout({entries: [{binding: 0, visibility: 2, texture: {sampleType: 'unfilterable-float'}}]});
-        pipeline = d.createRenderPipeline({layout: d.createPipelineLayout({bindGroupLayouts: [bgl]}),
-          vertex: {module, entryPoint: 'vs'}, fragment: {module, entryPoint: 'fs', targets: [{format: entry.shape.format}]}, primitive: {topology: 'triangle-list'}});
-        mipPipelines.set(entry.shape.format, pipeline);
+      const {format, float32} = entry.shape;
+      let program = mipPipelines.get(format);
+      if (!program) {
+        // Manual f32 interpolation changes half-float results even on a
+        // power-of-two chain. Use the same sampling operation as r186.
+        const filterable = !float32 || d.features?.has('float32-filterable');
+        const module = d.createShaderModule({label: 'f3d-storage-mips', code: filterable ? NATIVE_MIP_SHADER : MIPS});
+        const layout = filterable ? 'auto' : d.createPipelineLayout({bindGroupLayouts: [
+          d.createBindGroupLayout({entries: [{binding: 0, visibility: 2, texture: {sampleType: 'unfilterable-float'}}]})]});
+        const pipeline = d.createRenderPipeline({layout, vertex: {module, entryPoint: 'vs'},
+          fragment: {module, entryPoint: 'fs', targets: [{format}]}});
+        program = {pipeline, sampler: filterable ? d.createSampler({minFilter: 'linear'}) : null};
+        mipPipelines.set(format, program);
       }
+      const {pipeline, sampler} = program;
       const encoder = d.createCommandEncoder({label: 'f3d-storage-mips'});
       for (let level = 1; level < entry.shape.mipLevelCount; level++) {
-        const group = d.createBindGroup({layout: pipeline.getBindGroupLayout(0), entries: [{binding: 0,
-          resource: entry.native.createView({baseMipLevel: level - 1, mipLevelCount: 1})}]});
+        const entries = [{binding: 0, resource: entry.native.createView({baseMipLevel: level - 1, mipLevelCount: 1})}];
+        if (sampler) entries.push({binding: 1, resource: sampler});
+        const group = d.createBindGroup({layout: pipeline.getBindGroupLayout(0), entries});
         const pass = encoder.beginRenderPass({colorAttachments: [{view: entry.native.createView({baseMipLevel: level, mipLevelCount: 1}), loadOp: 'clear', storeOp: 'store', clearValue: [0,0,0,0]}]});
         pass.setPipeline(pipeline); pass.setBindGroup(0, group); pass.draw(3); pass.end();
       }

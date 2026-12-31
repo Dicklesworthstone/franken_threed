@@ -6,6 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {register} from 'node:module';
+import * as T from '../../upstream/three.js/build/three.webgpu.js';
 import {createThreeStorageTextures} from './three_storage_textures.mjs';
 
 // Keep the actual program module intact. Fail if this texture-only fixture
@@ -124,7 +125,7 @@ class WGSLNodeBuilder {
   getAttributesArray() { return []; }
 }
 const THREE = {REVISION: '186', Texture, StorageTexture, StorageArrayTexture, Storage3DTexture, DataArrayTexture, Texture3DNode,
-  Node, TextureNode, Material, NodeMaterial, MeshBasicNodeMaterial, BufferGeometry, Mesh, WGSLNodeBuilder,
+  Node, TextureNode, Material, NodeMaterial, MeshBasicNodeMaterial, BufferGeometry, Mesh, QuadMesh: T.QuadMesh, WGSLNodeBuilder,
   RenderObjectRefreshType: {NONE: 0, SHARED: 1, FULL: 2},
   UnsignedByteType: 'u8', HalfFloatType: 'f16', FloatType: 'f32', IntType: 'i32', UnsignedIntType: 'u32',
   RGBAFormat: 'rgba', RedFormat: 'r', RGFormat: 'rg', RedIntegerFormat: 'ri', RGIntegerFormat: 'rgi', RGBAIntegerFormat: 'rgbai', RGBIntegerFormat: 'rgbi',
@@ -243,10 +244,27 @@ test('linear float32 sampling is admitted only with the real device feature', t 
   assert.equal(d.groups[0].entries[1].texture.sampleType, 'float');
   assert.equal(f.storage.resolve(snapshots[0]).minFilter, 'linear');
 });
-test('linear float32 sampling without its feature fails before builder or GPU work', t => {
+function checkFloatLoads(f, source) {
+  // The pinned builder omits a sampler for ordinary FloatType reads on
+  // this device. A forced linear sampler is still illegal.
+  source.type = T.FloatType;
+  source.minFilter = source.magFilter = T.LinearFilter;
+  const builder = new T.WGSLNodeBuilder(new T.Mesh(), f.renderer);
+  assert.ok(builder.isUnfilterable(source));
+  assert.throws(() => f.storage.captureBinding({texture: f.texture, isSampler: true}), {code: 'THREE_STORAGE_TEXTURE_SAMPLER'});
+  f.node.sampler = false;
+  const program = f.compile();
+  assert.equal(program.groups[0].entries[0].texture.sampleType, 'unfilterable-float');
+  assert.deepEqual(f.capture(program).map(s => s.kind), ['sampled']);
+  assert.equal(f.device.samplers.length, 0);
+}
+test('unfilterable float32 permits loads but rejects bias before builder or GPU work', t => {
   const f = rig(t); f.texture.type = 'f32'; f.texture.minFilter = f.texture.magFilter = 'linear';
+  f.node.biasNode = new Node();
   assert.throws(f.compile, {code: 'THREE_NODE_PROGRAM_TEXTURE'});
   assert.equal(f.renderer.builds, 0); assert.equal(f.device.textures.length, 0);
+  f.node.biasNode = null;
+  checkFloatLoads(f, new T.StorageTexture());
 });
 test('compatible texture replacement reuses the graph but queued bindings retain the earlier image', t => {
   const f = rig(t), d = f.compile(), first = f.capture(d), secondTexture = new StorageTexture();
@@ -596,7 +614,10 @@ for (const auto of [false, true, undefined]) test(`volume mip ownership remains 
 for (const features of [[], ['float32-filterable']]) test(`volume float32 filtering follows features ${features}`, t => {
   const f = volumeRig(t, {features}); f.texture.type = 'f32'; f.texture.minFilter = f.texture.magFilter = 'linear';
   if (!features.length) {
-    assert.throws(f.compile, {code: 'THREE_NODE_PROGRAM_TEXTURE'}); assert.equal(f.renderer.builds, 0); return;
+    f.node.levelNode = new Node();
+    assert.throws(f.compile, {code: 'THREE_NODE_PROGRAM_TEXTURE'}); assert.equal(f.renderer.builds, 0);
+    f.node.levelNode = null;
+    return checkFloatLoads(f, new T.Storage3DTexture());
   }
   const d = f.compile(), snapshots = f.capture(d);
   assert.equal(d.groups[0].entries[0].sampler.type, 'filtering');

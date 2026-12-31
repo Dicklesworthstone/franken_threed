@@ -7,6 +7,7 @@ import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import SourceInfo from '../../upstream/three.js/src/renderers/common/Info.js';
 import SourceTextures from '../../upstream/three.js/src/renderers/common/Textures.js';
+import {Texture as SourceTexture} from '../../upstream/three.js/src/textures/Texture.js';
 import SourceTextureUtils from '../../upstream/three.js/src/renderers/webgpu/utils/WebGPUTextureUtils.js';
 import SourceRenderLists from '../../upstream/three.js/src/renderers/common/RenderLists.js';
 
@@ -616,6 +617,37 @@ function sourceTextureOwner(t, device) {
   return {update: texture => owner.updateTexture(texture), view: texture => backend.get(texture).texture, operations, info};
 }
 
+test('lost device retires texture allocations without disposing the public r186 images', async t => {
+  const {renderer, device, textures} = fixture(t);
+  await renderer.init();
+  const source = sourceTextureOwner(t, device);
+  const images = () => [data(t), new T.StorageTexture(4, 2), new T.DepthTexture(4, 2, T.UnsignedShortType),
+    Object.assign(new T.FramebufferTexture(4, 2), {type: T.HalfFloatType})];
+  const actual = images(), expected = images();
+  const state = (info, inputs) => [info.memory.textures, info.memory.texturesSize,
+    ...inputs.map(texture => info.memoryMap.get(texture))];
+  const compare = () => assert.deepEqual(state(renderer.info, actual), state(source.info, expected));
+  expected.forEach(source.update);
+  const start = textures.length;
+  for (const texture of actual) {
+    renderer.initTexture(texture);
+    texture.addEventListener('dispose', compare);
+  }
+  await renderer.waitForGPU();
+  assert.ok(textures.length > start);
+  compare();
+  renderer.onDeviceLost = compare;
+  device.lose();
+  await device.lost;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(textures.slice(start).every(texture => texture.destroyed));
+  compare();
+  for (const [i, texture] of actual.entries()) {
+    expected[i].dispose(); texture.dispose(); compare();
+    texture.removeEventListener('dispose', compare);
+  }
+});
+
 test('sampled Info follows r186 public texture lifetimes across versions and shared uploads', async t => {
   const {renderer, device} = fixture(t); await renderer.init();
   const source = sourceTextureOwner(t, device), actual = renderer.info, expected = source.info;
@@ -696,8 +728,55 @@ test('a disposed queued sample cannot publish or retire the replacement Info ent
   assert.equal(info.memoryMap.get(texture), 32);
   assert.equal(info.memory.textures, 1);
   device.lose(); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(inputs.diagnostics, {textures: 0, versions: 0, snapshotBytes: 0});
+  assert.equal(info.memoryMap.get(texture), 32);
+  assert.equal(info.memory.textures, 1);
+  texture.dispose();
   assert.equal(info.memoryMap.has(texture), false);
   assert.equal(info.memory.textures, 0);
+});
+
+test('native defaults construct one source texture per renderer, requested format and cube family', async t => {
+  const f = fixture(t), second = fixture(t);
+  await f.renderer.init(); await second.renderer.init();
+  const source = sourceTextureOwner(t, f.device), inputs = f.renderer._getSampledTextureInputs();
+  // The source oracle and the application build have separate ID counters.
+  const allocations = (run, Texture = T.Texture) => {
+    const before = new Texture().id;
+    run();
+    return new Texture().id - before - 1;
+  };
+  const textures = [];
+  const check = (Type, count, properties = {}) => {
+    const input = Object.assign(new Type(), properties), oracle = Object.assign(new Type(), properties);
+    textures.push(input, oracle);
+    assert.equal(allocations(() => inputs.layoutOf({texture: input, isSampledTexture: true})), 0);
+    const expected = allocations(() => source.update(oracle), SourceTexture);
+    assert.equal(expected, count);
+    assert.equal(allocations(() => f.renderer.initTexture(input)), expected);
+    return input;
+  };
+  const a = check(T.Texture, 1), b = check(T.Texture, 0);
+  const shared = view(f.renderer, a).texture;
+  assert.equal(view(f.renderer, b).texture, shared);
+  assert.equal(allocations(() => second.renderer.initTexture(a)), 1);
+  assert.notEqual(view(second.renderer, a).texture, shared);
+  check(T.Texture, 1, {colorSpace: T.SRGBColorSpace});
+  check(T.CubeTexture, 1); check(T.CubeTexture, 0);
+  check(T.CubeTexture, 1, {type: T.HalfFloatType});
+  check(T.CubeTexture, 1, {colorSpace: T.SRGBColorSpace});
+  const loading = check(T.DataTexture, 0);
+  loading.image = {data: new Uint8Array([1, 2, 3, 4]), width: 1, height: 1};
+  loading.needsUpdate = true; f.renderer.initTexture(loading);
+  assert.notEqual(view(f.renderer, loading).texture, shared);
+  f.renderer.copyTextureToTexture(loading, a);
+  await f.renderer.waitForGPU();
+  assert.notEqual(view(f.renderer, a).texture, shared);
+  assert.deepEqual([...view(f.renderer, a).texture.pixels], [1, 2, 3, 4]);
+  assert.equal(shared.pixels, undefined);
+  a.dispose(); assert.equal(view(f.renderer, b).texture, shared);
+  b.dispose(); check(T.Texture, 0);
+  for (const texture of textures) texture.dispose();
 });
 
 test('native version-zero placeholders match source allocation formats without reading CPU pixels', async t => {

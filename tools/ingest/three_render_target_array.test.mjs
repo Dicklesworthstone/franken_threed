@@ -12,6 +12,24 @@ function fixture(options = {}) {
 }
 const target = options => new THREE.RenderTarget(8, 4, {depth: 3, ...options});
 
+test('native 2D and layered targets use minification even with only one resident level', t => {
+  const f = fixture({flipY: false}); t.after(() => f.owner.dispose());
+  for (const depth of [1, 3]) for (const generateMipmaps of [false, true]) {
+    for (const minFilter of [THREE.NearestFilter, THREE.LinearFilter]) {
+      const source = target({depth, generateMipmaps, minFilter, magFilter: THREE.LinearFilter, anisotropy: 8});
+      t.after(() => source.dispose());
+      const {sampler, entry, viewDimension} = f.owner.captureNativeTexture(source.texture);
+      assert.equal(viewDimension, depth === 1 ? '2d' : '2d-array');
+      assert.equal(entry.shape.mipLevelCount, generateMipmaps ? 4 : 1);
+      assert.equal(sampler.minFilter, minFilter === THREE.NearestFilter ? 'nearest' : 'linear');
+      assert.equal(sampler.magFilter, 'linear');
+      assert.equal(sampler.mipmapFilter, 'nearest');
+      assert.equal(sampler.maxAnisotropy, 1);
+      assert.ok(sampler.lodMaxClamp >= (generateMipmaps ? 3 : 1));
+    }
+  }
+});
+
 test('source layered MRT preserves color layers and default shared depth with native array sampling', async t => {
   const f = fixture(), source = target({count: 2}); t.after(() => f.owner.dispose());
   source.textures[1].type = THREE.HalfFloatType; source.textures[1].format = THREE.RGFormat;

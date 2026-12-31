@@ -718,20 +718,28 @@ test('unlit point shadow backdrops share one conversion and keep their individua
 });
 
 for (const Type of [T.MeshStandardMaterial, T.MeshPhysicalMaterial])
-test(`point shadow receivers share a ${Type.name} conversion while keeping per-draw colors`, async t => {
+for (const receive of [true, false])
+test(`point shadow ${receive ? 'receivers' : 'nonreceivers'} share a ${Type.name} conversion while keeping per-draw colors`, async t => {
   const f = pointFixture(t), reds = [.125, .625, .875];
+  const map = new T.DataTexture(new Uint8Array([48, 96, 144, 255]), 1, 1);
+  map.needsUpdate = true;
+  t.after(() => map.dispose());
   const materials = reds.map(red => {
     const material = new Type();
+    if (!receive) material.map = map;
     material.color.setRGB(red, .25, .5);
     t.after(() => material.dispose());
     return material;
   });
   f.receiver.material = materials[0];
+  f.receiver.receiveShadow = receive;
+  f.receiver.castShadow = !receive;
   await f.renderer.init();
   f.renderer.render(f.scene, f.camera); await drain(f.renderer);
   for (const material of materials.slice(1)) {
     const mesh = new T.Mesh(f.receiver.geometry, material);
-    mesh.receiveShadow = true;
+    mesh.receiveShadow = receive;
+    mesh.castShadow = !receive && material === materials[1];
     f.scene.add(mesh);
   }
   const check = async conversions => {
@@ -796,6 +804,26 @@ test('failed first renderAsync preserves accepted point faces and leaves the nex
   assert.equal(f.scene.overrideMaterial, null); assert.equal(f.renderer.getRenderObjectFunction(), null);
 });
 
+test('a manual point bake retains the first update for the next cube camera exactly once', async t => {
+  const f = pointFixture(t), shadow = f.light.shadow, faces = [];
+  f.caster.onBeforeShadow = () => faces.push(f.renderer.getActiveCubeFace());
+  shadow.autoUpdate = false; shadow.needsUpdate = true;
+  await f.renderer.init();
+  f.renderer.render(f.scene, f.camera);
+  const {texture, depthTexture} = shadow.map;
+  assert.deepEqual([texture.version, depthTexture.version, shadow.needsUpdate], [1, 2, true]);
+  assert.equal(depthTexture.isArrayTexture, false);
+  assert.deepEqual([depthTexture.image.width, depthTexture.image.height, depthTexture.image.depth], [16, 16, 1]);
+  assert.equal(f.renderer.info.memoryMap.get(depthTexture), 16 * 16 * 6 * 4);
+  f.renderer.render(f.scene, f.camera);
+  assert.equal(faces.length, 6, 'same camera, same frame');
+  f.renderer.render(f.scene, f.camera.clone());
+  f.renderer.render(f.scene, f.camera.clone());
+  await drain(f.renderer);
+  assert.deepEqual(faces, [0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5]);
+  assert.deepEqual([texture.version, depthTexture.version, shadow.needsUpdate], [1, 2, false]);
+});
+
 test('point mapSize edits stay dormant on source update skips and resize at the next requested refresh', async t => {
   const f = pointFixture(t), faces = [];
   f.caster.onBeforeShadow = () => faces.push(f.renderer.getActiveCubeFace());
@@ -816,12 +844,17 @@ test('point mapSize edits stay dormant on source update skips and resize at the 
   assert.equal(map.width, 32); assert.equal(faces.length, 12);
   assert.equal(map.texture.image[0].width, 16, 'r186 changes the viewport but retains its original cube face allocation extent');
   assert.ok(targetPasses(f.device, 16, 16).slice(-6).every(pass => pass.viewport?.[2] === 32));
-  assert.equal(f.light.shadow.needsUpdate, false);
+  assert.deepEqual([map.texture.version, map.depthTexture.version, f.light.shadow.needsUpdate], [2, 4, true]);
+  assert.equal(map.depthTexture.image.width, 16);
   assert.equal(f.renderer._pending.length, 0); assert.equal(f.renderer._nodeCaptureBytes, 0);
   f.light.shadow.mapSize.set(16, 16);
   f.light.shadow.needsUpdate = true; f.renderer._nodes.nodeFrame.update();
   f.renderer.render(f.scene, f.camera); await drain(f.renderer);
   assert.equal(faces.length, 18);
+  assert.deepEqual([map.texture.version, map.depthTexture.version, f.light.shadow.needsUpdate], [3, 6, true]);
+  f.renderer._nodes.nodeFrame.update();
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  assert.equal(faces.length, 24);
   assert.equal(f.light.shadow.needsUpdate, false);
 });
 

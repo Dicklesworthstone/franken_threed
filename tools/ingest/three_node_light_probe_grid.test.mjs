@@ -161,6 +161,57 @@ test('inactive and unlit unbaked grids do not require registration and retain or
   assert.deepEqual(frames.filter(frame => frame.length).map(frame => frame.length), [2, 2, 2]);
 });
 
+function bakeGrid(renderer, scene, grid) {
+  const first = renderer._pending.length;
+  grid.bake(renderer, scene, {cubemapSize: 2, sampleCount: 8});
+  const requests = renderer._pending.slice(first);
+  const cube = requests[0].sourceTarget, projection = requests.find(r => r.sourceTarget.width === 9);
+  renderer._finishProbeBake(first, scene, cube, projection.scene, projection.sourceTarget, grid._renderTarget, []);
+  assert.ok(requests.every(r => r.lightingBake));
+  return {cube, batch: projection.destination, atlas: requests.at(-1).destination, count: requests.length};
+}
+
+test('offscreen probe preparation admits the next tick without unblocking ordinary cube renders', async t => {
+  const {renderer, grid, scene, camera} = recording(t), frames = [];
+  let next;
+  renderer.domElement.ownerDocument = {defaultView: {
+    requestAnimationFrame(callback) { next = callback; return 1; }, cancelAnimationFrame() { next = null; }
+  }};
+  await renderer.setAnimationLoop(time => frames.push(time));
+  const {cube, count} = bakeGrid(renderer, scene, grid);
+  assert.equal(count, 84);
+  next(16); assert.deepEqual(frames, [16]);
+  await renderer.waitForGPU();
+  renderer.setRenderTarget(cube); renderer.render(scene, camera);
+  renderer.setRenderTarget(null);
+  assert.equal(bakeGrid(renderer, scene, grid).cube, cube);
+  next(32); assert.deepEqual(frames, [16]);
+  await renderer.waitForGPU();
+  next(48); assert.deepEqual(frames, [16, 48]);
+});
+
+test('overlapping probe bakes retain the disposed projection and atlas until their queued consumers finish', async t => {
+  const {renderer, grid, scene, camera, device} = recording(t);
+  await renderer.init();
+  const previous = bakeGrid(renderer, scene, grid);
+  renderer.render(scene, camera);
+  scene.remove(grid); grid.dispose();
+  const next = new LightProbeGrid(4, 4, 4, 3, 3, 3);
+  t.after(() => next.dispose());
+  const current = bakeGrid(renderer, scene, next);
+  scene.add(next); renderer.render(scene, camera);
+  assert.notEqual(previous.batch, current.batch);
+  assert.notEqual(previous.atlas, current.atlas);
+  assert.ok(previous.batch.alive && previous.atlas.alive);
+  await renderer.waitForGPU();
+  const slices = device.passes.filter(pass => pass.draws.length && pass.desc.colorAttachments[0].view.texture.dimension === '3d');
+  assert.deepEqual(slices.map(pass => pass.desc.colorAttachments[0].view.texture.width),
+    [...Array(28).fill(2), ...Array(35).fill(3)]);
+  assert.ok(previous.batch.released && previous.atlas.released);
+  assert.ok(current.batch.alive && current.atlas.alive);
+  assert.equal(renderer._nodeCaptureBytes, 0);
+});
+
 test('explicit pending-render limits reject an oversized source bake and restore captured renderer state', async t => {
   for (const maxPendingRenders of [0, -1, Infinity, 1.5])
     assert.throws(() => createWebGPURendererClass(T, {maxPendingRenders}), {code: 'F3D_RENDERER_OPTIONS'});

@@ -73,6 +73,113 @@ const sampled = draw => [...draw.groups.values()].flatMap(({group}) => group.ent
   .map(entry => entry.resource?.texture).filter(Boolean);
 const uniformValues = draw => [...draw.contents.values()].flatMap(bytes => [...new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)]);
 
+test('an object callback saves the frame, draws a detached marker, samples it and restores the original pixels', async t => {
+  const f = await fixture(t, {antialias: true}), {renderer, scene, camera} = f;
+  f.mesh(new THREE.MeshBasicNodeMaterial());
+  const parent = f.mesh(new THREE.MeshBasicNodeMaterial({transparent: true}));
+  const saved = new THREE.FramebufferTexture(8, 8), mask = new THREE.FramebufferTexture(8, 8);
+  t.after(() => { saved.dispose(); mask.dispose(); });
+  const material = color => {
+    const result = new THREE.NodeMaterial();
+    result.fog = false; result.depthWrite = false; result.colorNode = color;
+    return result;
+  };
+  const pink = material(N.vec4(1, 0, 1, 1)), restore = material(N.texture(saved)), effect = material(N.vec4(1));
+  effect.occlusionMap = mask;
+  effect.vertexNode = N.Fn(({material}) =>
+    N.vec4(N.positionGeometry.xy, N.textureLoad(material.occlusionMap, N.ivec2(2, 2)).r, 1))();
+  const quad = new THREE.Mesh(parent.geometry, pink), lights = new THREE.Node(), hooks = [];
+  quad.onBeforeRender = (r, s, c, g, m) => hooks.push(m);
+  parent.onBeforeRender = () => {
+    const draw = m => renderer.renderObject(quad, scene, camera, parent.geometry, m, null, lights);
+    renderer.copyFramebufferToTexture(saved, new THREE.Vector4(2, 3, 8, 8));
+    draw(pink);
+    renderer.copyFramebufferToTexture(mask, new THREE.Vector4(2, 3, 8, 8));
+    draw(restore);
+    draw(effect);
+  };
+  renderer.render(scene, camera);
+  assert.deepEqual(hooks, [pink, restore, effect]);
+  await renderer.waitForGPU();
+  const [first, second] = copies(f.events), draws = meshDraws(f.events);
+  assert.equal(copies(f.events).length, 2);
+  assert.equal(draws.length, 5);
+  assert.equal(meshDraws(f.events.slice(0, f.events.indexOf(first))).length, 1);
+  assert.equal(meshDraws(f.events.slice(0, f.events.indexOf(second))).length, 2);
+  assert.ok(sampled(draws[2]).includes(first.destination.texture));
+  assert.ok(sampled(draws[3]).includes(second.destination.texture));
+  assert.match(draws[3].pipeline.vertex.module.code, /textureLoad\(/);
+  assert.equal(renderer._nodeCaptureBytes, 0);
+});
+
+test('a rejected nested draw releases its pending copy and restores the ordinary after-render boundary', async t => {
+  const f = await fixture(t), {renderer, scene, camera} = f;
+  const parent = f.mesh(new THREE.MeshBasicNodeMaterial()), other = new THREE.Mesh(new THREE.BoxGeometry());
+  const target = new THREE.FramebufferTexture(4, 4);
+  t.after(() => target.dispose());
+  parent.onBeforeRender = () => {
+    renderer.copyFramebufferToTexture(target);
+    renderer.renderObject(other, scene, camera, other.geometry, other.material, null, new THREE.Node());
+  };
+  assert.throws(() => renderer.render(scene, camera), {code: 'THREE_NODE_PROGRAM_HOOK'});
+  assert.equal(renderer._nodeCaptureBytes, 0);
+  parent.onBeforeRender = THREE.Object3D.prototype.onBeforeRender;
+  parent.onAfterRender = () => renderer.copyFramebufferToTexture(target);
+  renderer.render(scene, camera);
+  await renderer.waitForGPU();
+  assert.equal(copies(f.events).length, 1);
+  assert.equal(meshDraws(f.events.slice(0, f.events.indexOf(copies(f.events)[0]))).length, 1);
+});
+
+test('device loss releases GPU targets while r186 Info follows source disposal', async t => {
+  const {renderer, device} = await fixture(t);
+  const source = new SourceInfo(), {info} = renderer;
+  const textures = new SourceTextures({}, {createTexture() {}, destroyTexture() {}, delete() {}}, source);
+  const target = new THREE.RenderTarget(8, 8, {count: 2}), reference = target.clone();
+  const state = (owner, rt) => [owner.memory.renderTargets, owner.memory.textures, owner.memory.texturesSize,
+    ...rt.textures.map(texture => owner.memoryMap.get(texture))];
+  const compare = () => assert.deepEqual(state(info, target), state(source, reference));
+  textures.updateRenderTarget(reference);
+  renderer.initRenderTarget(target);
+  target.texture.addEventListener('dispose', compare);
+  target.addEventListener('dispose', compare);
+  await renderer.waitForGPU();
+  compare();
+  assert.ok(renderer._targets.allocatedBytes > 0);
+  renderer.onDeviceLost = compare;
+  device.lose();
+  await device.lost;
+  await assert.rejects(renderer.waitForGPU(), {code: 'THREE_TARGET_GPU'});
+  assert.equal(renderer._targets.allocatedBytes, 0);
+  assert.equal(renderer._targets.size, 0);
+  compare();
+  reference.texture.dispose(); target.texture.dispose();
+  compare();
+  reference.dispose(); target.dispose();
+  compare();
+  assert.equal(info.memory.renderTargets, 0);
+  assert.equal(info.memory.textures, 0);
+});
+
+test('renderer disposal after loss detaches both preloaded and initialized target images', async t => {
+  const {renderer, device} = await fixture(t);
+  const target = new THREE.RenderTarget(8, 8), preload = new THREE.RenderTarget(4, 4);
+  renderer.initRenderTarget(target);
+  renderer.initTexture(preload.texture);
+  await renderer.waitForGPU();
+  renderer.onDeviceLost = () => {};
+  const {memory} = renderer.info;
+  device.lose();
+  await device.lost;
+  assert.equal(memory.textures, 3);
+  await renderer.dispose();
+  for (const image of [target, target.texture, preload.texture]) {
+    assert.equal(image._listeners?.dispose?.length ?? 0, 0);
+    image.dispose();
+  }
+  assert.equal(memory.textures, 0);
+  assert.equal(memory.renderTargets, 0);
+});
 
 test('cold CubeCamera captures share one implicit depth image and one source color version across faces', async t => {
   const {renderer, scene} = await fixture(t);
