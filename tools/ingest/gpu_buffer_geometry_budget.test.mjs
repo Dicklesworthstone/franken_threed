@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {createGpuBufferGeometry,bufferGeometrySnapshot,createGpuResidencyAccount} from './gpu_buffer_geometry.mjs';
+import {createGpuBufferGeometry,bufferGeometrySnapshot,createGpuResidencyAccount,createGpuProgramGeometry,programGeometrySnapshot} from './gpu_buffer_geometry.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {createWebGLInstanceHistory} from './webgl_instance_history.mjs';
 import {createThreePassGeometry} from './three_pass_geometry.mjs';
+import {createThreePassInstances} from './three_pass_instances.mjs';
 const T=await import(pathToFileURL(path.join(process.env.F3D_THREE_ROOT??path.resolve('upstream/three.js'),'build/three.core.js')));
 const geometry=()=>new T.BufferGeometry().setAttribute('position',new T.Float32BufferAttribute([0,0,0,1,0,0,0,1,0],3));
 
@@ -293,6 +294,62 @@ test('an upload hook can queue a later draw while live streams take over release
   assert.equal(new Float32Array(live[0].data)[0],8);
   assert.equal(new Float32Array(live[1].data)[2],7);
   later.release();gpu.dispose();views.dispose();history.dispose();
+});
+
+test('large live program replacements keep the idle slots and replay the complete accepted images',t=>{
+  const d=geometryDevice(),g=geometry(),passes=createThreePassInstances(T),{history}=passes;
+  const program=['position','normal'].map((name,location)=>({name,location,locations:1,components:3,scalar:'float'}));
+  const stream=(value,tail=0)=>{
+    const a=new T.BufferAttribute(new Float32Array(30000),3);
+    a.array[0]=value;a.array[29999]=tail;return a;
+  };
+  const a=stream(3,-0),b=stream(4,77),c=stream(5),e=stream(6);
+  const select=(p,n)=>g.setAttribute('position',p).setAttribute('normal',n);
+  g.setDrawRange(0,3);
+  const gpu=createGpuProgramGeometry(d,select(a,b),program,{sceneOwnedBuffers:true,instanceHistory:history});
+  t.after(()=>{gpu.dispose();passes.dispose();});
+  const read=()=>programGeometrySnapshot(gpu,d).vertexBuffers;
+  const first=read(),words=slot=>new Float32Array(first[slot].data);
+  function replace(p,n){
+    const finish=history.beginPrivateSubmission();
+    try{
+      select(p,n);gpu.update({maxAdditionalBytes:0});
+      read().forEach((buffer,i)=>assert.equal(buffer,first[i]));
+    }finally{finish();}
+  }
+  a.array[0]=12;b.array[0]=13;
+  replace(c,e);
+  assert.deepEqual([words(0)[0],words(0)[29999],words(1)[0],words(1)[29999]],[5,0,6,0]);
+  b.array[1]=14;b.addUpdateRange(1,1);b.needsUpdate=true;
+  replace(a,b);
+  assert.deepEqual([words(0)[0],words(0)[29999],words(1)[0],words(1)[1],words(1)[29999]],[3,-0,4,14,77]);
+  assert.equal(b.updateRanges.length,0);assert.equal(d.buffers.length,2);assert.equal(gpu.bufferBytes,240000);
+
+  // A previously captured reader or an active nested draw keeps its bytes.
+  for(const nested of [false,true]){
+    const old=read()[0],expected=old.data.slice(0);
+    const finish=history.beginPrivateSubmission(),end=nested?history.beginPrivateSubmission():null;
+    if(!nested)read();
+    select(nested?a:c,b);
+    assert.throws(()=>gpu.update({maxAdditionalBytes:0}),{code:'GEOMETRY_GPU_LIMIT'});
+    gpu.update();assert.notEqual(read()[0],old);
+    assert.deepEqual(old.data,expected);end?.();assert.equal(old.destroyed,false);
+    finish();assert.equal(old.destroyed,true);
+  }
+  const end=history.beginPrivateSubmission();
+  select(new T.BufferAttribute(new Float32Array(30003),3),new T.BufferAttribute(new Float32Array(30003),3));
+  assert.throws(()=>gpu.update({maxAdditionalBytes:0}),{code:'GEOMETRY_GPU_LIMIT'});
+  end();
+  // A later slot's hook can read the earlier slot and abort the update.
+  const old=read(),finish=history.beginPrivateSubmission(),failure=Error('upload aborted');
+  let observed;
+  select(stream(7),stream(8).onUpload(()=>{observed=new Float32Array(read()[0].data)[0];throw failure;}));
+  assert.throws(()=>gpu.update(),error=>error===failure);
+  assert.equal(observed,3);assert.equal(read()[0],old[0]);
+  g.attributes.normal.onUpload(T.BufferAttribute.prototype.onUploadCallback);
+  gpu.update();finish();
+  assert.deepEqual(read().map(buffer=>new Float32Array(buffer.data)[0]),[7,8]);
+  g.dispose();assert.equal(gpu.bufferBytes,0);assert.ok(d.buffers.every(buffer=>buffer.destroyed));
 });
 
 test('scene replacements retire after submission and replay only accepted attribute bytes',()=>{

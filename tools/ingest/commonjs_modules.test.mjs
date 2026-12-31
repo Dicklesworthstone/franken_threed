@@ -49,6 +49,15 @@ test('browser CommonJS detection skips the pinned distribution and clear runtime
   assert.throws(() => commonjsFormat(runtime, node), SyntaxError);
 });
 
+test('only the pinned browser MikkTSpace module can keep its dormant Node decoder fallback', () => {
+  const url = new URL('../../upstream/three.js/examples/jsm/libs/mikktspace.module.js', import.meta.url).href;
+  const sources = createModuleSources();
+  assert.equal(commonjsFormat(url, sources), 'module');
+  assert.equal(commonjsFormat(url, sources, {required: true}), 'mixed-commonjs');
+  const changed = createModuleSources(code => code + '\nmodule.require("other");');
+  assert.equal(commonjsFormat(url, changed), 'mixed-commonjs');
+});
+
 const packageFiles = () => ({
   'main.mjs': `import value from 'ordinary'; import again from 'ordinary';
     import condition from 'conditions';

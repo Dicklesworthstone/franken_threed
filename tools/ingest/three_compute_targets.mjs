@@ -161,6 +161,18 @@ export function createThreeComputeTargets({targets, device, signal = null,
     },
     layout(snapshot) { return validate(snapshot).layout; },
     validateDispatch,
+    // Large synchronous bakes can fill the completion budget while their
+    // captured draws drain. Wait outside the borrow, only when the next
+    // dispatch's validation and distinct producers would exceed the limit.
+    preparation(snapshots) {
+      if (!pending.size || pending.size + snapshots.length + 1 <= maxPending) return null;
+      const owners = new Set();
+      for (const snapshot of snapshots) {
+        const entry = leased.get(snapshot)?.source.entry;
+        if (entry) owners.add(entry.historyGroup ?? entry);
+      }
+      return owners.size && pending.size + owners.size + 1 > maxPending ? this.whenIdle() : null;
+    },
     withDispatch(snapshots, run, targetRead) {
       live();
       if (typeof run !== 'function') fail('CALLBACK', 'Expected a synchronous submitted-use callback');

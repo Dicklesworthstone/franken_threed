@@ -45,6 +45,19 @@ export class GpuCanvasFrame {
   }
 }
 const owners = new WeakMap();
+// Only an uninterrupted scene draw may defer a fresh WebGL buffer's clear.
+// The lazy texture accessor identifies this borrow, the owned view identifies
+// its first submitted pass. Neither table contains a swapchain image.
+const firstDraws = new WeakSet(), pendingClears = new WeakMap();
+export function deferCanvasClear(texture) {
+  if (typeof texture === 'function') firstDraws.add(texture);
+}
+export function submitCanvasDraw(queue, command, descriptor) {
+  const color = descriptor.colorAttachments[0];
+  const commit = pendingClears.get(color?.view)?.(color, descriptor.depthStencilAttachment);
+  queue.submit([command]);
+  commit?.();
+}
 const RENDER_ATTACHMENT = 16;
 const COPY_SRC = 1;
 const COPY_DST = 2;
@@ -326,7 +339,13 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
         fail('BUDGET', 'Frame history exceeds the attachment budget including in-flight old targets');
       return extra;
     };
-    const initialize = () => {
+    let pendingView;
+    const initialized = () => {
+      if (pendingView) pendingClears.delete(pendingView);
+      pendingView = undefined;
+      current.initialized = true; current.frameToken = historyToken;
+    };
+    const initialize = (defer = false) => {
       if (!history) {
         // Direct uses may modify shared depth/MSAA attachments. A later history
         // borrow must not combine that state with an older owned color image.
@@ -342,11 +361,26 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
       // first actual borrow for its token starts a new drawing buffer.
       checked(() => {
         if (!current.preserved) { allocatePreserved(current, width, height); current.bytes += extra; }
+        if (defer) {
+          pendingView = current.colorView ?? current.preservedView;
+          pendingClears.set(pendingView, (color, depth) => {
+            // Inspect actual load ops after scissor and masked stencil clears
+            // have been lowered. A load needs fresh defaults before submit.
+            if (color.loadOp === 'clear' && color.storeOp === 'store' &&
+                (!current.colorView || color.resolveTarget === current.preservedView) &&
+                (!current.depthView || depth?.view === current.depthView &&
+                  depth.depthLoadOp === 'clear' && depth.depthStoreOp === 'store' &&
+                  (depthFormat !== 'depth24plus-stencil8' ||
+                    depth.stencilLoadOp === 'clear' && depth.stencilStoreOp === 'store'))) return initialized;
+            initialize();
+          });
+          return;
+        }
         const encoder = device.createCommandEncoder({label: 'f3d-canvas-initialize'});
         if (nativeOutput && frameToken.importCanvas) {
           encoder.copyTextureToTexture({texture: context.getCurrentTexture()}, {texture: current.preserved}, [width, height, 1]);
           device.queue.submit([encoder.finish()]);
-          current.initialized = true; current.frameToken = historyToken;
+          initialized();
           return;
         }
         // Native output quads retain their own depth/stencil history.
@@ -358,18 +392,22 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
           ...(current.colorView ? {resolveTarget: current.preservedView} : {}),
           clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store'}],
           ...(depth ? {depthStencilAttachment: depth} : {})});
-        pass.end(); device.queue.submit([encoder.finish()]); current.initialized = true; current.frameToken = historyToken;
+        pass.end(); device.queue.submit([encoder.finish()]); initialized();
       });
     };
     const acquire = (needView = true) => {
       checkBorrow();
-      if (!needView && presentation) return;
+      if (!needView && presentation) {
+        if (pendingView) initialize();
+        return;
+      }
       if (directConversion && !preserveDrawingBuffer && frameToken === null && !views) {
         allocationBytes(); // A refused allocation must not acquire a page image.
         canvasTexture = checked(() => context.getCurrentTexture());
         historyToken = presentationTokens.get(canvasTexture) ?? {};
       }
-      initialize();
+      if (!views) initialize(needView && glHistoryRows && !preserveDrawingBuffer &&
+        frameToken !== null && firstDraws.has(texture));
       views ??= checked(() => {
         if (history) {
           presentation = current.preserved;
@@ -387,6 +425,7 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
       current.used = true;
       return views;
     };
+    const texture = () => { acquire(false); return presentation; };
     // Lazy attachments acquire the presentation texture only when a renderer
     // first reads a view. A draw that throws before that point (for example an
     // explicit preparation boundary) presents nothing, so the canvas keeps its
@@ -414,7 +453,7 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
     try {
       let result;
       try {
-        result = draw(attachments, lazy ? () => { acquire(false); return presentation; } : presentation, lazy ? depth : current.depth);
+        result = draw(attachments, lazy ? texture : presentation, lazy ? depth : current.depth);
       } finally {
         // A later frame also holds the owner's busy flag. Revoke this call's
         // accessors before inspecting a caller-owned thenable or presenting.
@@ -425,6 +464,11 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
         fail('ASYNC_FRAME', 'Frame views must be consumed and submitted synchronously; returned work is not cancelled');
       }
     } finally {
+      // A refused draw or a throwing submit never supplied the promised clear.
+      if (pendingView) {
+        pendingClears.delete(pendingView);
+        if (!terminal) initialize();
+      }
       // Keep color/depth/MSAA storage owned across presentation boundaries.
       // The swapchain remains a same-turn borrow. Straight-alpha output applies
       // only the compositor conversion here, after source blending/quantization;

@@ -3,7 +3,7 @@ import test from 'node:test';
 import {createGpuAnimationRenderer} from './animation_render.mjs';
 import {markDirectNodeDraw} from './three_node_program_gpu.mjs';
 import {createAnimationRenderBundleCache} from './animation_render_bundles.mjs';
-import {bufferGeometrySnapshot, createGpuBufferGeometry, createGpuProgramGeometry} from './gpu_buffer_geometry.mjs';
+import {bufferGeometrySnapshot, createGpuBufferGeometry, createGpuInstanceAttributes, createGpuProgramGeometry} from './gpu_buffer_geometry.mjs';
 import {createGpuCompute} from './gpu_compute.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
@@ -136,7 +136,7 @@ test('program-only bundles defer fixed storage until concurrent first registrati
   assert.equal(fixed().length,0);
   const [a,b]=await Promise.all([r.addMesh(ordinary),r.addMesh(ordinary)]);
   assert.equal(fixed().length,1);
-  assert.equal(r.allocatedBytes,4000*256);
+  assert.equal(r.allocatedBytes,65536);
   r.render(frame([draw(node,5)]));
   assert.equal(r.bundleDiagnostics.reuses,2);
   for(const value of [3,4])r.render(frame([{mesh:a,baseColor:[1,0,0,1]},draw(node,value),{mesh:b,baseColor:[0,0,1,1]}]));
@@ -148,6 +148,57 @@ test('program-only bundles defer fixed storage until concurrent first registrati
   assert.deepEqual([...packets.slice(144,148)],[0,0,1,1]);
   assert.equal(blue.groups.get(0).group.entries[0].resource.buffer,fixed()[0]);
   assert.equal(r.bundleDiagnostics.reuses,3);
+});
+
+for(const instancing of [false,true])
+test(`deferred draws grow once and replace both native and ordinary bindings (storage=${instancing})`,async t=>{
+  const d=geometryDevice(),gpu=createGpuBufferGeometry(d,source());
+  const instances=createGpuInstanceAttributes(d,{isInstancedMesh:true,count:1,instanceColor:null,
+    instanceMatrix:{...attribute(new Float32Array(I()),16),isInstancedBufferAttribute:true,meshPerAttribute:1}});
+  const maxDraws=300,capacity=maxDraws*256;
+  const r=await createGpuAnimationRenderer(d,{deferDrawArena:true,instancing,renderBundles:instancing,maxDraws,maxBytes:capacity});
+  t.after(()=>{r.dispose();instances.dispose();gpu.dispose();});
+  const ordinary=await r.addMesh(gpu),native=await r.addMesh(gpu,{instances});
+  const fixed=()=>d.buffers.filter(b=>b.label==='f3d-animation-draw');
+  const small=[{mesh:native,baseColor:[1,0,0,1]},ordinary];
+  const full=[...small,...Array(maxDraws-3).fill(ordinary),{mesh:native,baseColor:[0,0,1,1]}];
+  r.render(frame(small));r.render(frame(small));
+  assert.equal(fixed()[0].size,65536);
+  if(instancing)assert.equal(r.bundleDiagnostics.reuses,1);
+  assert.throws(()=>r.render(frame([...full,ordinary])),{code:'ANIMATION_RENDER_LIMIT'});
+  const bad={mesh:ordinary,get baseColor(){throw new Error('late getter');}};
+  assert.throws(()=>r.render(frame([...full.slice(0,-1),bad])),/late getter/);
+  assert.equal(d.snapshots.length,2);
+  assert.equal(fixed().length,1);
+  r.render(frame(full));
+  const [old,next]=fixed();
+  assert.ok(old.destroyed);
+  assert.equal(next.size,capacity);
+  assert.equal(r.allocatedBytes,capacity);
+  const draws=d.snapshots.at(-1);
+  assert.deepEqual([...words(draws[0],0).slice(16,20)],[1,0,0,1]);
+  assert.deepEqual([...words(draws.at(-1),0).slice(16,20)],[0,0,1,1]);
+  assert.equal(draws.at(-1).groups.get(0).offsets[0],capacity-256);
+  r.render(frame(small));r.render(frame(small));await r.whenIdle();
+  for(const batch of d.snapshots.slice(2))for(const draw of batch)
+    assert.equal(draw.groups.get(0).group.entries[0].resource.buffer,next);
+  if(instancing)assert.equal(r.bundleDiagnostics.reuses,2);
+  assert.equal(fixed().length,2);
+});
+
+test('failed fixed storage growth cannot submit with a retired group or publish a bundle',async t=>{
+  const d=geometryDevice(),gpu=createGpuBufferGeometry(d,source());
+  const r=await createGpuAnimationRenderer(d,{deferDrawArena:true,renderBundles:true,maxDraws:257});
+  t.after(()=>{r.dispose();gpu.dispose();});
+  const mesh=await r.addMesh(gpu);
+  r.render(frame([mesh]));await r.whenIdle();
+  d.allocateError=new Error('draw buffer growth refused');
+  assert.throws(()=>r.render(frame(Array(257).fill(mesh))),d.allocateError);
+  assert.equal(r.failed,true);
+  assert.equal(r.bundleDiagnostics.cachedBundles,0);
+  assert.equal(d.snapshots.length,1);
+  assert.deepEqual(d.scopes,[]);
+  assert.throws(()=>r.render(frame([mesh])),d.allocateError);
 });
 
 test('failed deferred allocation publishes no fixed meshes and retires the one shared buffer',async()=>{
@@ -276,6 +327,25 @@ test('deferred ESSL uniforms grow before a larger draw list without moving earli
   check();await r.whenIdle();
   assert.deepEqual(pages(),grown);
   assert.ok(r.bundleDiagnostics.reuses>0);
+});
+
+test('a collapsed view can submit native camera uniforms but never use a singular fixed projection',async t=>{
+  const {d,r,ordinary,gpu,builtin,node}=await setup();
+  t.after(()=>{r.dispose();gpu.dispose();ordinary.dispose();});
+  const input=frame([draw(node,3)]);
+  input.viewProjection[0]=Infinity;
+  input.viewProjection[12]=NaN;
+  const start=[d.writes.length,d.submissions.length];
+  for(const invalid of [
+    {...input,draws:[...input.draws,builtin]}, {...input,draws:[builtin,...input.draws]},
+    {...input,hizCull:{}}, {...input,viewProjection:input.viewProjection.slice(1)},
+    {...input,viewProjection:Array(16).fill(null)},
+  ]) assert.throws(()=>r.render(invalid),/View-projection matrix/);
+  assert.deepEqual([d.writes.length,d.submissions.length],start);
+  r.render(input);
+  assert.deepEqual([...words(d.snapshots.at(-1)[0],0)],[3,3,3,3]);
+  r.render(frame([builtin]));
+  assert.equal(d.snapshots.at(-1)[0].pipeline.vertex.entryPoint,'vertex_main');
 });
 
 for(const instancing of [false,true]) for(const renderBundles of [false,true])

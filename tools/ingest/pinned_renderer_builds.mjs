@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { posix } from 'node:path';
 import { loaderModuleHash } from './three_loader_resources.mjs';
 import { buildName, buildHash } from './renderer_build_identity.mjs';
 export { pinnedRendererBuilds } from './renderer_build_identity.mjs';
@@ -142,6 +143,22 @@ export function pinnedLoaderContentHash(name) {
   if (!digest) throw new TypeError(`Missing pinned loader hash for ${name}`);
   return 'sha256:' + digest;
 }
+
+// Inspector checks the ordered imports of each retained module, including
+// the optional strict validator imported separately by the application.
+export function* pinnedMaterialXImports() {
+  function dependency(file, name) {
+    const hash = name === 'three/webgpu' ? buildHash('three.webgpu.js') :
+      name === 'three/tsl' ? buildHash('three.tsl.js') : HELPERS.get(posix.join(posix.dirname(file), name))[0];
+    return [name, 'sha256:' + hash];
+  }
+  yield [pinnedLoaderContentHash('MaterialXLoader'), ['three/webgpu', ...LOADER_IMPORTS.get('MaterialXLoader')]
+    .map(name => dependency('loaders/MaterialXLoader.js', name))];
+  for (const [file, [hash, ...imports]] of HELPERS) {
+    if (file.startsWith('loaders/materialx/'))
+      yield ['sha256:' + hash, imports.map(name => dependency(file, name))];
+  }
+}
 const LOADER_IMPORTS = new Map([
   ['HDRCubeTextureLoader', ['../loaders/HDRLoader.js']],
   ['EXRLoader', ['../libs/fflate.module.js']],
@@ -183,6 +200,9 @@ const HELPERS = new Map([
   ['loaders/materialx/MaterialXArchive.js', ['0a64017cbcd445d16e9445fcbc397d28bca6bac90d84369fdf9d535379710d23', '../../libs/fflate.module.js']],
   ['loaders/materialx/MaterialXDocument.js', ['54731ec10e10f490631e8a368fd02287c717fb1f7c72ad6c1e3c108e971e6346', 'three/webgpu', 'three/tsl', './MaterialXLog.js', './compile/MaterialXCompileRegistry.js', './parse/MaterialXParser.js', './MaterialXSurfaceMappings.js', './MaterialXNodeLibrary.js', './MaterialXHextile.js', './MaterialXUtils.js']],
   ['loaders/materialx/MaterialXHextile.js', ['c5b66db6dbef89dd938fd3c9a4d2556d1f9910ac75622e42cad6a6ed439da542', 'three/tsl']],
+  ['loaders/materialx/MaterialXInterfaceValidation.js', ['cdb00211861b9bd34f7e9f16c7a7be5fb058fe1fc0d45fbc3de9301d91db3805',
+    './MaterialXNodeLibrary.js', './MaterialXLog.js', './MaterialXNodeInterfaceRegistry.js']],
+  ['loaders/materialx/MaterialXNodeInterfaceRegistry.js', ['cd33dc5bf0f65fd41f880daa472e6ed1f2303df1453000d4e20a518a166df336']],
   ['loaders/materialx/MaterialXLog.js', ['8f4d2cef9a8990e524ff5364bdc7ea5edb59e82166215bef6c36b0a19bf003e4']],
   ['loaders/materialx/MaterialXNodeLibrary.js', ['024f1b090963e1ec3ebd1d3233b35439d8412f7a837dd652deb4240f2bc0761b', 'three/tsl', './MaterialXUtils.js']],
   ['loaders/materialx/MaterialXSurfaceMappings.js', ['3d4d1221f120adfe3a26001fce1e9a5666e14d1cad6512c16dc61d2c9120b178', 'three/webgpu', './MaterialXLog.js', 'three/tsl']],

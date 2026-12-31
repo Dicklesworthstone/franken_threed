@@ -168,7 +168,13 @@ export async function runAnimationRenderChecks(device) {
     await renderer.whenIdle();
     pixel(await image(), 32, 34, [255, 255, 0, 255], "reflected front face");
     results.push("reflected winding");
-    renderer.render({ ...frame([{ mesh, baseColor: [1, 0, 0, 1] }]), scissor: [0, 0, 32, 64] });
+    const scissored = { ...frame([{ mesh, baseColor: [1, 0, 0, 1] }]), scissor: [0, 0, 32, 64] };
+    renderer.render(scissored);
+    await renderer.whenIdle();
+    pixels = await image();
+    pixel(pixels, 30, 34, [255, 0, 0, 255], "inside scissored clear");
+    pixel(pixels, 34, 34, [255, 255, 0, 255], "scissored clear preserves the preceding yellow draw");
+    renderer.render({ ...scissored, clearAttachmentsBeforeScissor: true });
     await renderer.whenIdle();
     pixels = await image();
     pixel(pixels, 30, 34, [255, 0, 0, 255], "inside scissor");

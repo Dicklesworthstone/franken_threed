@@ -69,7 +69,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
   };
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) reject('LIMIT', 'Invalid bundle geometry history budget');
   const owners = new WeakMap(), records = new Set(), geometries = new Map(), disposedSources = new WeakSet(), indexViews = new WeakMap();
-  let allocatedBytes = 0, disposed = false;
+  let allocatedBytes = 0, disposed = false, uploadEpoch = null;
   const live = () => { if (disposed) reject('DISPOSED', 'Bundle geometry histories are disposed'); };
   const keep = generation => { generation.refs++; };
   const drop = generation => { if (--generation.refs === 0) allocatedBytes -= generation.array.byteLength; };
@@ -124,6 +124,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
   // A dynamic group can have thousands of independent observers of one view.
   // These operations capture only the view, never a particular observer's hold.
   function viewOperations(view) {
+    let checkedEpoch;
     return {
       // A cached draw reads these source owners even if the public geometry
       // now names other attributes. Storage upload identities remain per use.
@@ -134,13 +135,23 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
       retain() { if (view.refs === 0) reject('RELEASED', 'Bundle geometry view has retired'); return lease(view); },
       refreshUploaded(sameResidency = false) {
         if (view.refs === 0) reject('RELEASED', 'Bundle geometry view has retired');
-        const selected = view.selected.map(source => {
+        // Many observers can hold the same immutable view. Only publishing a
+        // generation can make a previously current selection need a refresh.
+        if (uploadEpoch && checkedEpoch === uploadEpoch) return null;
+        let selected, current = true;
+        for (let i = 0; i < view.selected.length; i++) {
+          const source = view.selected[i];
           const generation = !source.gpu && owners.get(source.owner)?.generation;
-          return !generation || generation === source.generation ||
-            sameResidency && generation.residency !== source.generation.residency
-            ? source : {...source, generation};
-        });
-        if (selected.every((source, index) => source === view.selected[index])) return null;
+          if (!generation || generation === source.generation) continue;
+          current = false;
+          if (sameResidency && generation.residency !== source.generation.residency) continue;
+          selected ??= view.selected.slice();
+          selected[i] = {...source, generation};
+        }
+        // A different residency can still be selected by a later unrestricted
+        // refresh. Never remember a match that depended on that restriction.
+        if (current) checkedEpoch = uploadEpoch ??= {};
+        if (!selected) return null;
         const latest = view.state.variants.get(view.key);
         if (latest && selected.every((source, index) =>
           source.owner === latest.selected[index].owner && source.generation === latest.selected[index].generation)) {
@@ -253,6 +264,10 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     captureIndexAttribute(attribute, view, true).install();
     return inspect(view);
   }
+  function reuseView(view, held) {
+    if (view.state.variants.size > 1) rememberView(view);
+    return held?.geometry === view.geometry ? held : lease(view);
+  }
   // The common mesh already has the exact immutable selection for its shader.
   // Direct draws match the public layout. Replay matches recorded owners and
   // returns either a resident lease or the inputs needing an upload.
@@ -263,20 +278,26 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     const index = fillIndex === undefined ? geometry.index : fillIndex, range = packetRange ? FULL_RANGE : geometry.drawRange;
     if (!range) return null;
     const vertexCount = cached ? cached.geometry.vertexCount : attributes.position?.count ?? geometry.vertexCount;
+    // A recorded selection ends with its optional index. Only the vertex
+    // slots stay fixed on replay, even when a live index appears or goes away.
+    const slots = cached ? cached.selected.length - (cached.geometry.index ? 1 : 0) : names.length;
     variants: for (const view of state.variants.values()) {
       const prior = view.geometry;
-      if (view.selected.length !== names.length + (index ? 1 : 0) ||
+      if (view.selected.length !== slots + (index ? 1 : 0) ||
           prior.drawRange.start !== range.start || prior.drawRange.count !== range.count ||
           prior.isInstancedBufferGeometry !== (geometry.isInstancedBufferGeometry === true) ||
           prior.vertexCount !== vertexCount) continue;
+      let current = !!cached;
       for (let i = 0; i < view.selected.length; i++) {
-        const source = view.selected[i], name = i < names.length ? names[i] : null;
-        if (cached && name !== null && cached.selected[i]?.name !== name) continue variants;
+        const source = view.selected[i], name = i === slots ? null : cached ? cached.selected[i].name : names[i];
         const a = name === null ? index : cached ? cached.selected[i].attribute : attributes[name], shape = source.shape;
         if (name !== source.name || source.gpu || source.interleaved || a !== source.owner) continue variants;
         const record = owners.get(a);
         if (record?.generation !== source.generation || record.provisional) continue variants;
-        if (cached) continue;
+        if (cached) {
+          if (record.renderId !== renderId) current = false;
+          continue;
+        }
         if (a.isInterleavedBufferAttribute || a.isStorageBufferAttribute || a.isStorageInstancedBufferAttribute ||
             a.array !== source.array || !a.array.byteLength || a.count !== shape[0] || a.itemSize !== shape[1] ||
             a.normalized !== shape[4] || a.gpuType !== shape[5] || (a.isFloat16BufferAttribute === true) !== shape[6] ||
@@ -286,6 +307,9 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
             a.usage === three.DynamicDrawUsage && record.renderId !== renderId ||
             record.type !== a.array.constructor || record.length !== a.array.length) continue variants;
       }
+      // Replay matched every recorded slot and the live index. If all their
+      // uploads are current, there is nothing left to check or mark.
+      if (current) return reuseView(view, held);
       // A replay already owns the vertex layout. Geometries.updateAttribute
       // consults Attributes once per render call, even for dynamic buffers.
       // Match the complete view first so rejected variants never run getters.
@@ -318,8 +342,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
       // Mark the whole selection only after every attribute matched. A later
       // draw in this render must still see this upload if the CPU edits a slot.
       for (const source of inputs) owners.get(source.owner).renderId = renderId;
-      if (state.variants.size > 1) rememberView(view);
-      return held?.geometry === view.geometry ? held : lease(view);
+      return reuseView(view, held);
     }
     return null;
   }
@@ -374,7 +397,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     // _renderBundle refreshes the recorded RenderObject directly. Its vertex
     // selection stays cached until RenderObjects.get runs on re-recording.
     // Geometries.getIndex, in contrast, selects the live index for uploads.
-    const resident = !privateOutput && !ambientNormal && Array.isArray(attributeNames)
+    const resident = !privateOutput && !ambientNormal && (cached || Array.isArray(attributeNames))
       ? residentView(geometry, attributeNames, renderId, held, packetRange, cached, fillIndex) : null;
     if (resident?.geometry) return resident;
     const selection = resident?.selection ?? selectInputs(geometry, attributeNames, captureIndexAttribute, cached, fillIndex);
@@ -483,7 +506,9 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
         }
         const residency = record.generation?.residency ?? {};
         if (record.generation) drop(record.generation);
-        record.generation = {array, refs: 1, residency}; allocatedBytes += array.byteLength; record.version = source.owner.version;
+        record.generation = {array, refs: 1, residency};
+        uploadEpoch = null; // Invalidate before reading the public version, which may reenter.
+        allocatedBytes += array.byteLength; record.version = source.owner.version;
         (created ??= new Set()).add(record.generation);
         record.type = source.array.constructor; record.length = source.array.length;
       }
@@ -492,7 +517,11 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     }
     const lifetime = generatedViewLifetime(geometry);
     const base = geometryState(lifetime ? geometry.geometry : geometry, lifetime?.nodeInputs, draw);
-    const state = lifetime ? generatedState(base, geometry, lifetime) : base;
+    // A program can pin a selection of ordinary attributes (e.g. normalized
+    // GLTF positions) without owning any of their storage. Share the source
+    // cache only after capturing its selection. Layout, owner and upload
+    // generation must still match below, including for queued draws.
+    const state = lifetime && !lifetime.publicInputsOnly ? generatedState(base, geometry, lifetime) : base;
     const initial = base.initialInputs;
     if (initial && !initial.retired && draw?.initialInputs?.deref() === initial) {
       initial.named = [];
@@ -529,8 +558,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     const previous = state.variants.get(key);
     if (previous && selection.every((source, i) => source.owner === previous.selected[i].owner &&
         source.generation === previous.selected[i].generation)) {
-      if (state.variants.size > 1) rememberView(previous);
-      return held?.geometry === previous.geometry ? held : lease(previous);
+      return reuseView(previous, held);
     }
     const view = makeView(state, selection, range, vertexCount, instanced, key);
     rememberView(view);
@@ -538,7 +566,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     if (created) for (const generation of view.generations) if (created.has(generation)) uploadedBytes += generation.array.byteLength;
     const packet = lease(view, uploadedBytes);
     // A queued compile may first capture after its program retired.
-    if (lifetime && !lifetime.listeners) state.retire();
+    if (state !== base && !lifetime.listeners) state.retire();
     return packet;
   }
   function generatedState(base, geometry, lifetime) {

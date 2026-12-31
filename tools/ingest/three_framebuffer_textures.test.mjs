@@ -74,6 +74,25 @@ test('uninitialized source viewport extents admit shader metadata before the fir
   assert.equal(f.textures.length, 2);
 });
 
+test('framebuffer minification uses the native view range and preserves WebGL base-level sampling', t => {
+  for (const webgl of [false, true]) for (const mips of [false, true]) {
+    for (const minFilter of [THREE.LinearFilter, THREE.NearestFilter]) {
+      const f = fixture(t, {webgl}), texture = framebuffer(5, 3, mips);
+      texture.minFilter = minFilter;
+      const lease = f.owner.captureFramebuffer(texture), sample = f.owner.captureBinding(sampler(texture));
+      texture.minFilter = THREE.LinearMipmapLinearFilter;
+      f.owner.withDispatch([lease, sample], () => {
+        const {descriptor} = f.owner.resolve(sample);
+        assert.equal(descriptor.minFilter, minFilter === THREE.LinearFilter ? 'linear' : 'nearest');
+        assert.equal(descriptor.magFilter, 'linear');
+        assert.equal(descriptor.mipmapFilter, 'nearest');
+        assert.equal(descriptor.lodMaxClamp, webgl ? 0 : 32);
+      });
+      f.owner.release(lease); f.owner.release(sample);
+    }
+  }
+});
+
 test('copy and mip pyramid share one encoder after the temporary mip flag is restored', async t => {
   const f = fixture(t), texture = framebuffer(5, 3), rectangle = {x: 2, y: 1, z: 5, w: 3};
   const lease = f.owner.captureFramebuffer(texture, {rectangle});
@@ -90,7 +109,7 @@ test('copy and mip pyramid share one encoder after the temporary mip flag is res
   assert.equal(commands.events[0].source.mipLevel, 0);
   assert.deepEqual(commands.events[0].destination.origin, {x: 0, y: 0, z: 0});
   assert.equal(view.texture, commands.events[0].destination.texture); assert.equal(view.descriptor.mipLevelCount, 3);
-  assert.equal(nativeSampler.descriptor.lodMaxClamp, 2); assert.equal(view.texture.format, 'rgba16float');
+  assert.equal(nativeSampler.descriptor.lodMaxClamp, 32); assert.equal(view.texture.format, 'rgba16float');
   assert.equal(view.texture.sampleCount, 1); assert.equal(view.texture.usage & 7, 7);
   for (const token of [lease, read, sample]) f.owner.release(token);
   await f.owner.whenIdle(); assert.equal(f.scopes.length, 0);

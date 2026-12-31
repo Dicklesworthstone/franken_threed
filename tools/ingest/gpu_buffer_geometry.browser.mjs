@@ -37,7 +37,7 @@ export async function runBufferGeometryRenderChecks(device, {renderBundles = fal
       const index=attribute(new Uint16Array([0,1,2]),1);
       const geometry={attributes:{position,color:colors},index,drawRange:{start:0,count:3}};
       gpu=createGpuBufferGeometry(device,geometry);
-      renderer=await createGpuAnimationRenderer(device,{instancing,renderBundles,depthFormat:'depth32float'});
+      renderer=await createGpuAnimationRenderer(device,{instancing,renderBundles,deferDrawArena:true,depthFormat:'depth32float'});
       const mesh=await renderer.addMesh(gpu), frame=(draws)=>({colorView,depthView,viewProjection:identity(),draws});
       renderer.render(frame([mesh]));await renderer.whenIdle();
       pixel(await image(),32,34,[255,0,0,255],'initial RGB source stream');
@@ -81,6 +81,24 @@ export async function runBufferGeometryRenderChecks(device, {renderBundles = fal
         results.push(`persistent bundle reuse (instancing=${instancing})`);
       }
       check(gpu.diagnostics.allocations===3,'stable geometry allocated replacement buffers');
+      // Grow past the first 64 KiB between submissions without waiting. Only
+      // the final slot of the expanded draw list reaches the right pixel.
+      geometry.drawRange.count=3;
+      index.array.set([0,1,2]);index.version++;colors.array.fill(1);colors.version++;gpu.update();
+      const outside=identity();outside[12]=4;
+      const first=[{mesh,worldMatrix:left,baseColor:[1,0,0,1]}];
+      const more=Array(256).fill({mesh,worldMatrix:outside});
+      more.push({mesh,worldMatrix:right,baseColor:[0,0,1,1]});
+      renderer.render(frame(first));
+      const initial=renderer.allocatedBytes;
+      renderer.render({...frame(more),loadOp:'load',depthLoadOp:'load'});
+      await renderer.whenIdle();const expanded=await image();
+      check(renderer.allocatedBytes>initial,'draw storage did not grow');
+      pixel(expanded,16,34,[255,0,0,255],'before draw storage growth');
+      pixel(expanded,48,34,[0,0,255,255],'last expanded packet');
+      renderer.render(frame(first));await renderer.whenIdle();
+      pixel(await image(),16,34,[255,0,0,255],'original schedule after growth');
+      results.push(`in-flight draw storage growth (instancing=${instancing})`);
       if (!instancing) {
         const rgb=attribute(new Float32Array(9),3);
         const native=createGpuBufferGeometry(device,{attributes:{position,color:rgb},drawRange:{start:0,count:3}},

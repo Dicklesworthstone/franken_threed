@@ -807,6 +807,7 @@ for (const [example, ...addons] of [
   ['postprocessing_ssr_denoise', 'TemporalReprojectNode', 'RecurrentDenoiseNode', 'SharpenNode', 'SSRNode', 'SunLightNode'],
   ['postprocessing_ao', 'GTAONode', 'SSAONode', 'depthAwareBlur', 'RoundedBoxGeometry', 'TRAANode'],
   ['postprocessing_lensflare', 'LensflareNode', 'BloomNode', 'GaussianBlurNode', 'UltraHDRLoader'],
+  ['lensflares', 'LensflareMesh', 'FlyControls'],
   ['postprocessing_motion_blur', 'MotionBlur', 'GLTFLoader', 'OrbitControls', 'SunLight', 'SunLightNode'],
   ['postprocessing_3dlut', 'Lut3DNode', 'LUTCubeLoader', 'LUT3dlLoader', 'LUTImageLoader'],
   ['postprocessing_pixel', 'PixelationPassNode', 'SunLight', 'SunLightNode'],
@@ -815,12 +816,23 @@ for (const [example, ...addons] of [
   ['postprocessing_sobel', 'SobelOperatorNode'],
   ['postprocessing_radial_blur', 'radialBlur'],
   ['backdrop_area', 'hashBlur'],
+  ['backdrop_water', 'voronoiNoise', 'GaussianBlurNode', 'GLTFLoader', 'OrbitControls'],
   ['sky', 'SkyMesh'],
   ['water', 'Water2Mesh', 'BloomNode', 'FXAANode', 'UltraHDRLoader', 'GLTFLoader', 'DRACOLoader'],
   ['ocean', 'WaterMesh', 'SkyMesh', 'BloomNode', 'OrbitControls'],
   ['custom_fog', 'TerrainGenerator', 'ForestGenerator', 'FirstPersonControls', 'ImprovedNoise', 'SkyMesh', 'BufferGeometryUtils'],
   ['custom_fog_scattering', 'TreeGenerator', 'FirstPersonControls', 'GaussianBlurNode'],
   ['lights_sunlight', 'SunLight', 'SunLightNode', 'SunShadowNode', 'SunLightShadow', 'SkyMesh', 'FirstPersonControls'],
+  ['lights_physical', 'OrbitControls'],
+  ['display_stereo', 'StereoPassNode', 'AnaglyphPassNode', 'ParallaxBarrierPassNode', 'StereoCompositePassNode', 'CameraUtils', 'OrbitControls'],
+  ['lightprobe', 'LightProbeGenerator', 'LightProbeHelperGPU', 'OrbitControls'],
+  ['lightprobe_cubecamera', 'LightProbeGenerator', 'LightProbeHelperGPU', 'OrbitControls'],
+  ['lightprobes', 'LightProbeGrid', 'LightProbeGridHelper', 'LightProbeGridNode', 'LightProbeGridUtils', 'OrbitControls'],
+  ['lights_rectarealight', 'RectAreaLightHelper', 'RectAreaLightTexturesLib', 'OrbitControls'],
+  ['materials_envmaps_bpcem', 'RectAreaLightHelper', 'RectAreaLightTexturesLib', 'OrbitControls'],
+  ['materials_envmaps_groundprojected', 'GroundedSkybox', 'HDRLoader', 'DRACOLoader', 'GLTFLoader', 'OrbitControls'],
+  ['volume_lighting_rectarea', 'RectAreaLightTexturesLib', 'ImprovedNoise', 'Bayer', 'GaussianBlurNode', 'OrbitControls'],
+  ['deferred', 'UltraHDRLoader', 'TeapotGeometry', 'OrbitControls'],
   ['particles_soft', 'SoftParticles'],
   ['rtt', 'Inspector'],
   ['multisampled_renderbuffers', 'Inspector'],
@@ -828,6 +840,15 @@ for (const [example, ...addons] of [
   ['instance_points', 'GeometryUtils', 'OrbitControls'],
   ['lines_fat_wireframe', 'Wireframe', 'LineSegmentsGeometry', 'WireframeGeometry2', 'OrbitControls'],
   ['lines_fat_raycasting', 'LineSegments2', 'LineSegmentsGeometry', 'Line2', 'LineGeometry', 'OrbitControls'],
+  ['geometry_loft', 'LoftGeometry', 'RoomEnvironment', 'SunLight', 'SunLightNode', 'OrbitControls'],
+  ['camera_logarithmicdepthbuffer', 'TextGeometry', 'FontLoader'],
+  ['materials_toon', 'TextGeometry', 'FontLoader', 'OrbitControls'],
+  ['morphtargets_face', 'KTX2Loader', 'WorkerPool', 'ktx-parse.module', 'zstddec.module', 'ColorSpaces',
+    'meshopt_decoder.module', 'GLTFLoader', 'RoomEnvironment', 'OrbitControls'],
+  ['loader_materialx', 'MaterialXLoader', 'MaterialXDocument', 'MaterialXArchive', 'MaterialXLog', 'MaterialXParser',
+    'MaterialXInterfaceValidation', 'MaterialXNodeInterfaceRegistry', 'MaterialXNodeLibrary', 'MaterialXCompileRegistry',
+    'MaterialXSurfaceMappings', 'MaterialXUtils', 'MaterialXHextile', 'mikktspace.module', 'fflate.module', 'BufferGeometryUtils'],
+  ['mesh_batch', 'SortUtils', 'OrbitControls'],
   ['compute_particles_rain', 'OrbitControls', 'BufferGeometryUtils'],
   ['compute_particles_snow', 'TeapotGeometry', 'GaussianBlurNode'],
   ['shadow_contact', 'GaussianBlurNode', 'OrbitControls'],
@@ -851,7 +872,166 @@ for (const [example, ...addons] of [
   const source = /<script type="module">([\s\S]*?)<\/script>/.exec(html)[1];
   const opaque = tail => analyzeModuleAst(source + '\n' + tail, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes;
   assert.equal(opaque(''), false);
-  assert.equal(opaque('plugin(renderer.domElement)'), true);
+  if (example === 'camera_logarithmicdepthbuffer') {
+    const renamed = source.replaceAll('initView', 'buildView').replaceAll('objects.', 'panes.').replace('const objects =', 'const panes =');
+    assert.equal(analyzeModuleAst(renamed, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes, false);
+    assert.equal(opaque('const left = objects.normal.renderer; left.setSize(32, 32)'), false);
+    for (const use of [
+      'plugin(objects.normal.renderer.domElement)', 'plugin(objects.logzbuf.renderer)',
+      'const r = objects.normal.renderer; plugin(r)', 'objects.logzbuf.renderer.getContext()',
+      'plugin(objects.normal)', 'const { normal } = objects; plugin(normal)', 'const alias = objects; plugin(alias.normal)',
+      'objects[key].renderer.render(scene, camera)', 'objects.normal[key]', 'objects.normal.camera()',
+      'objects.normal.renderer = other', 'delete objects.normal.scene', 'objects.logzbuf = other',
+      'objects.normal.renderer.render = plugin', 'plugin(initView)', 'export { initView }',
+      'initView(scene, "extra", true).then(plugin)', 'const view = await initView(scene, "extra", false)',
+      'Object.prototype.then = plugin', 'initView = plugin', 'objects.extra = await initView?.(scene)',
+      'if (ready) plugin(objects.normal)', 'for (const v of [objects.logzbuf]) plugin(v.renderer)',
+      'const alias = objects; const {logzbuf: right} = alias; plugin(right)',
+    ]) assert.equal(opaque(use), true, use);
+    const field = 'renderer: renderer,';
+    assert.ok(source.includes(field));
+    for (const replacement of [
+      'then: plugin, ' + field, '__proto__: foreign, ' + field, '[key]: renderer,',
+      'get renderer() { return renderer; },', '...extra, ' + field, 'renderer: other, ' + field,
+    ]) assert.equal(analyzeModuleAst(source.replace(field, replacement), entry.id, {}, contract)
+      .routing_facts.has_opaque_gl_escapes, true, replacement);
+  } else if (example === 'morphtargets_face') {
+    // This renderer is local to init(). Exercise the escape in its own scope.
+    assert.equal(analyzeModuleAst(source.replace('await renderer.init();', 'plugin(renderer.domElement);'),
+      entry.id, {}, contract).routing_facts.has_opaque_gl_escapes, true);
+    const detect = '.detectSupport( renderer )';
+    assert.ok(source.includes(detect));
+    for (const use of ['.inspect( renderer )', '.detectSupport( renderer, plugin )', '.detectSupport( renderer.domElement )'])
+      assert.equal(analyzeModuleAst(source.replace(detect, use), entry.id, {}, contract)
+        .routing_facts.has_opaque_gl_escapes, true, use);
+    assert.equal(opaque('KTX2Loader.prototype.detectSupport = plugin'), true);
+  } else assert.equal(opaque('plugin(renderer.domElement)'), true);
+  if (example === 'materials_envmaps_groundprojected') {
+    const convert = 'cubeRenderTarget.fromEquirectangularTexture( renderer, envMap );';
+    assert.ok(source.includes(convert));
+    for (const use of [
+      'plugin(cubeRenderTarget); ' + convert, 'cubeRenderTarget[key] = plugin; ' + convert,
+      'THREE.CubeRenderTarget.prototype.fromEquirectangularTexture = plugin; ' + convert,
+      convert.replace('cubeRenderTarget.', 'other.'), convert.replace('Target.', 'Target?.'),
+      convert.replace('.fromEquirectangularTexture', '["fromEquirectangularTexture"]'),
+      convert.replace('renderer, envMap', 'envMap, renderer'), convert.replace('envMap', 'envMap, plugin'),
+      convert.replace('envMap', 'plugin()'), 'const alias = ' + convert, convert + ' plugin(cubeRenderTarget);',
+    ]) assert.equal(analyzeModuleAst(source.replace(convert, use), entry.id, {}, contract)
+      .routing_facts.has_opaque_gl_escapes, true, use);
+    for (const ctor of ['other.CubeRenderTarget', 'THREE.WebGLCubeRenderTarget', 'THREE[key]'])
+      assert.equal(analyzeModuleAst(source.replace('THREE.CubeRenderTarget', ctor), entry.id, {}, contract)
+        .routing_facts.has_opaque_gl_escapes, true, ctor);
+  }
+  if (example === 'lensflares') {
+    const handoff = 'controls.domElement = container;';
+    const attach = 'container.appendChild( renderer.domElement );';
+    const escapes = text => analyzeModuleAst(text, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes;
+    assert.ok(source.includes(handoff) && source.includes(attach));
+    assert.equal(escapes(source.replaceAll('container', 'stage')), false);
+    for (const tail of ['plugin(container)', 'container = foreign', 'controls = other', 'plugin(controls.domElement)',
+      'container.appendChild = plugin', 'Object.defineProperty(controls, "domElement", descriptor)',
+      'plugin(renderer.domElement)', 'export {container}']) assert.equal(opaque(tail), true, tail);
+    for (const [before, after] of [
+      [handoff, 'controls.domElement = host.canvas;'], [handoff, 'controls.domElement = document.body;'],
+      [handoff, 'controls[key] = container;'], [handoff, 'controls.domElement ||= container;'],
+      [handoff, 'const el = ' + handoff], [handoff, '{ const controls = plugin; ' + handoff + ' }'],
+      [attach, ''], [attach, 'container.appendChild( other );'], [attach, 'if (ready) ' + attach],
+      [attach, 'container.appendChild( renderer.domElement, extra );'],
+      ["document.createElement( 'div' )", "document.createElement( tag )"],
+      ['new FlyControls(', 'new Plugin('],
+    ]) assert.equal(escapes(source.replace(before, after)), true, after);
+  }
+  if (example === 'lightprobes') {
+    const bake = 'await probes.bake( renderer, scene, { cubemapSize: 32, near: 0.05, far: 20 } )';
+    const escapes = text => analyzeModuleAst(text, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes;
+    assert.ok(source.includes(bake));
+    assert.equal(escapes(source.replaceAll(/(?<!\.)\bprobes\b/g, 'volume')), false);
+    assert.equal(escapes(source.replace('probesHelper.probes', 'probesHelper.volume')), true);
+    for (const tail of [
+      'probes.bake = plugin', 'probes[key] = plugin', 'plugin(probes)', 'const alias = probes',
+      'const ctor = LightProbeGrid', 'LightProbeGrid.prototype.bake = plugin', 'export {probes}',
+      'probes = new OtherGrid()', 'plugin(probesHelper)', 'plugin(scene)', 'scene.add = plugin',
+      'const h = LightProbeGridHelper', 'probesHelper = foreign', 'plugin(probesHelper.probes)',
+      'plugin(renderer)', 'renderer.getContext()'
+    ]) assert.equal(opaque(tail), true, tail);
+    for (const use of [
+      bake.slice(6), 'const result = ' + bake, bake.replace('probes.bake', 'probes[key]'),
+      bake.replace('probes.bake', 'probes?.bake'), bake.replace('scene,', 'other,'),
+      bake.replace('32', 'plugin()'), bake.replace('32', '32, ...rest'), bake.replace('renderer,', 'renderer.domElement,'),
+      '{ const probes = foreign; ' + bake + ' }', 'await (async probes => ' + bake + ')(foreign)',
+    ]) assert.equal(escapes(source.replace(bake, use)), true, use);
+    for (const name of ['LightProbeGrid', 'LightProbeGridHelper']) {
+      const edge = entry.static_imports.find(e => e.specifier.endsWith('/' + name + '.js'));
+      const alias = {...edge, imported_bindings: [{type: 'namespace', local: 'other'}]};
+      const duplicate = {...entry, static_imports: [...entry.static_imports, alias]};
+      const verified = inspectorRendererContract({...graph, modules: {...graph.modules, [entry.id]: duplicate}});
+      assert.equal(verified?.contract.bindings.has(name) ?? false, false);
+    }
+  }
+  if (example === 'lightprobe_cubecamera') {
+    const read = 'await LightProbeGenerator.fromCubeRenderTarget( renderer, cubeRenderTarget )';
+    assert.ok(source.includes(read));
+    for (const use of [
+      read.slice(6), read.replace('Generator.', 'Generator?.'), read.replace('.fromCubeRenderTarget', '["fromCubeRenderTarget"]'),
+      read.replace('Generator.', 'GeneratorAlias.'), read.replace('cubeRenderTarget', 'foreign'),
+      read.replace('cubeRenderTarget', 'cubeRenderTarget, plugin'), read.replace('renderer,', 'renderer.domElement,'),
+      '(plugin(LightProbeGenerator), ' + read + ')', '(plugin(cubeRenderTarget), ' + read + ')',
+      '(LightProbeGenerator.fromCubeRenderTarget = plugin, ' + read + ')',
+      '(LightProbeGenerator[key] = plugin, ' + read + ')', '(cubeRenderTarget.texture = foreign, ' + read + ')',
+      'await (async LightProbeGenerator => ' + read + ')(plugin)',
+    ]) assert.equal(analyzeModuleAst(source.replace(read, use), entry.id, {}, contract)
+      .routing_facts.has_opaque_gl_escapes, true, use);
+    const edge = entry.static_imports.find(e => e.specifier.endsWith('/LightProbeGenerator.js'));
+    const alias = {...edge, imported_bindings: [{type: 'namespace', local: 'other'}]};
+    const duplicate = {...entry, static_imports: [...entry.static_imports, alias]};
+    const verified = inspectorRendererContract({...graph, modules: {...graph.modules, [entry.id]: duplicate}});
+    assert.equal(verified?.contract.bindings.has('LightProbeGenerator') ?? false, false);
+  }
+  if (example === 'deferred') {
+    const add = 'scene.add( resolveMesh );';
+    assert.ok(source.includes(add));
+    const refused = replacement => analyzeModuleAst(source.replace(add, replacement), entry.id, {}, contract)
+      .routing_facts.has_opaque_gl_escapes;
+    for (const use of [
+      'other.add(resolveMesh);', 'scene[key](resolveMesh);', 'scene.add?.(resolveMesh);',
+      'const result = scene.add(resolveMesh);', 'scene.add(resolveMesh, other);',
+      'scene.add = plugin; ' + add, 'THREE.Scene.prototype.add = plugin; ' + add,
+      'plugin(scene); ' + add, 'const alias = scene; ' + add, 'scene = other; ' + add,
+      'const mesh = resolveMesh; ' + add, 'resolveMesh.render(renderer); ' + add,
+      'plugin(resolveMesh); ' + add, 'resolveMesh.layers.set = plugin; ' + add,
+      'function capture(pass) { pass(scene, camera); } ' + add,
+    ]) assert.equal(refused(use), true, use);
+    for (const ctor of ['other.Scene', 'THREE.Group', 'THREE[ctor]'])
+      assert.equal(analyzeModuleAst(source.replace('new THREE.Scene()', 'new ' + ctor + '()'), entry.id, {}, contract)
+        .routing_facts.has_opaque_gl_escapes, true, ctor);
+  }
+  if (example === 'lights_physical') {
+    const toggle = "gui.add( params, 'shadows' );";
+    assert.ok(source.includes(toggle));
+    for (const use of [
+      '', "gui.add(params, 'shadows', [true, false]);", "gui.addColor(params, 'shadows');",
+      'const editor = ' + toggle, toggle + toggle, 'plugin(params); ' + toggle,
+      'params.shadows = false; ' + toggle, 'params[key] = plugin; ' + toggle,
+      '({enabled: params.shadows} = other); ' + toggle, 'const alias = params; ' + toggle,
+      'params.update(); ' + toggle, "plugin.add(params, 'shadows');",
+    ]) assert.equal(analyzeModuleAst(source.replace(toggle, use), entry.id, {}, contract)
+      .routing_facts.has_opaque_gl_escapes, true, use);
+    for (const init of ['shadows: 1', 'get shadows() { return true; }', 'shadows: true, ...other'])
+      assert.equal(analyzeModuleAst(source.replace('shadows: true', init), entry.id, {}, contract)
+        .routing_facts.has_opaque_gl_escapes, true, init);
+  }
+  if (example === 'mesh_batch') {
+    const remove = 'document.body.removeChild( renderer.domElement );';
+    assert.ok(source.includes(remove));
+    for (const use of [
+      'plugin.removeChild(renderer.domElement);', 'document.body.removeChild(renderer);',
+      'const canvas = ' + remove, 'plugin(document.body.removeChild(renderer.domElement));',
+      'document.body.removeChild = plugin; ' + remove, '({f: document.body.removeChild} = hooks); ' + remove,
+      'document.body[key] = plugin; ' + remove, 'document.body.removeChild(renderer.domElement, plugin);',
+      'document.body["removeChild"](renderer.domElement);', 'document.body.removeChild?.(renderer.domElement);',
+    ]) assert.equal(analyzeModuleAst(source.replace(remove, use), entry.id, {}, contract)
+      .routing_facts.has_opaque_gl_escapes, true, use);
+  }
   if (example === 'lights_sunlight') {
     const init = 'renderer.init().then( updateSun );';
     assert.ok(source.includes(init));
@@ -1017,6 +1197,13 @@ for (const [example, ...addons] of [
     assert.equal(rename('vec3').has_opaque_gl_escapes, true);
     assert.equal(rename('_indirectSpecular').has_opaque_gl_escapes, true);
   }
+  if (example === 'loader_materialx') {
+    const tangents = 'computeMikkTSpaceTangents( geometry, MikkTSpace )';
+    assert.ok(source.includes(tangents));
+    for (const value of ['THREE', 'renderer', 'renderer.domElement', 'flag ? MikkTSpace : THREE'])
+      assert.equal(analyzeModuleAst(source.replace(tangents, tangents.replace(', MikkTSpace', ', ' + value)),
+        entry.id, {}, contract).routing_facts.has_opaque_gl_escapes, true, value);
+  }
   if (example === 'postprocessing_ssaa') {
     assert.equal(opaque('const clear = renderer.setClearColor'), true);
     assert.equal(opaque('renderer.setClearColor = plugin'), true);
@@ -1123,6 +1310,15 @@ test("Inspector compute admission requires pinned addons, the shared renderer an
   assert.equal(opaque(''), false);
   const folder = "const group = renderer.inspector.createParameters('A').addFolder('B'); const nested = group.addFolder('C');";
   assert.equal(opaque(folder + "nested.addColor(params, 'color').onChange(update);"), false);
+  const display = 'nested.paramList.domElement.style.display';
+  assert.equal(opaque(folder + display + " = 'none'; " + display + " = '';"), false);
+  for (const use of [
+    'plugin(nested.paramList.domElement)', 'const style = nested.paramList.domElement.style',
+    'nested.paramList.domElement.style.color = "red"', 'nested.paramList.domElement.style = plugin',
+    'nested["paramList"].domElement.style.display = "none"', 'nested.paramList.domElement.style[key] = "none"',
+    display + ' = plugin()', display + ' = "block"', display + ' += "none"', 'plugin(' + display + ' = "none")',
+    'let g = nested; g = plugin; g.paramList.domElement.style.display = "none"',
+  ]) assert.equal(opaque(folder + use), true, use);
   for (const tail of ['plugin(nested)', 'nested.parameters.inspector.settings.extensions = {}', 'plugin(group.addFolder)'])
     assert.equal(opaque(folder + tail), true, tail);
   for (const tail of ['plugin(renderer)', 'renderer.backend.device', 'renderer.getContext()',

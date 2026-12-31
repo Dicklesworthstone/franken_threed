@@ -39,6 +39,27 @@ test('all inputs to one dispatch share a fence and retain independent producer c
   assert.equal(fences() - initial, 4);
 });
 
+test('pending graphics reads wait for target capacity without relaxing direct submission limits', async t => {
+  const r = await rig({adapterOptions: {maxPending: 3}}), grid = new RenderTarget(), fence = deferred();
+  t.after(() => { fence.resolve(); r.adapter.dispose(); r.renderer.dispose(); });
+  r.renderer.produce(grid, 1);
+  const inputs = [sampled, sampler].map(binding => r.adapter.captureBinding(binding(grid.texture)));
+  r.storages[0].wait(fence.promise);
+  const submit = () => r.adapter.withDispatch(inputs, () => r.adapter.resolve(inputs[0]));
+  assert.equal(r.adapter.preparation(inputs), null);
+  submit();
+  assert.equal(r.adapter.preparation([{}]), null, 'an unrelated draw requires no target capacity');
+  assert.throws(submit, {code: 'THREE_COMPUTE_TARGET_BUDGET'});
+  let settled = false;
+  const ready = r.adapter.preparation(inputs).then(() => { settled = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, false);
+  assert.equal(r.adapter.preparation(inputs), null, 'sampler and view share one producer');
+  fence.resolve(); await ready;
+  assert.equal(r.adapter.diagnostics.pending, 0);
+  submit(); await r.adapter.whenIdle();
+});
+
 test('target-input compilation joins binding validation without awaiting the producer completion fence', async t => {
   const r = await rig(), target = new RenderTarget(), validation = deferred(), completion = deferred();
   r.renderer.produce(target, 17); r.storages[0].wait(completion.promise);

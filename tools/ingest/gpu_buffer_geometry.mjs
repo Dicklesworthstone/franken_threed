@@ -534,6 +534,12 @@ function createResidency(device, geometry, {
   // clear current, so the next update reads the source again.
   const immutable = immutableSources.has(geometry);
   let settled = null, settledShape = null, separateColumn;
+  const programHistory = registry === programStates && sourceAttributeCallbacks && sceneOwnedBuffers ? instanceHistory : null;
+  let lastRead;
+  function readCurrent() {
+    if (programHistory) lastRead = programHistory.submissionId;
+    return current;
+  }
   const stopped = new Promise((_, reject) => { rejectStopped = reject; }); stopped.catch(() => {});
   const stats = {allocations: 0, uploads: 0, uploadedBytes: 0, updates: 0};
   if (registry===instanceStates || registry===programStates) stats.instanceRefits=0;
@@ -845,7 +851,7 @@ function createResidency(device, geometry, {
     // A fresh private buffer and its shadow both start at positive zero.
     // A failed callback may leave version -1 *after* a write, so distinguish
     // that retry from first use by the physical write revision.
-    let from = start * array.BYTES_PER_ELEMENT, to = end * array.BYTES_PER_ELEMENT;
+    let from = start * array.BYTES_PER_ELEMENT, to = end * array.BYTES_PER_ELEMENT, acceptedEnd;
     if (sceneOwnedBuffers && fullUpload && !record.shadowStale && (record.version >= 0 || record.revision === 0) &&
         (array instanceof Float32Array && array.byteLength >= 64 * 1024 ||
          (array instanceof Uint32Array || array instanceof Uint16Array) && array.byteLength >= 16 * 1024 &&
@@ -853,9 +859,9 @@ function createResidency(device, geometry, {
       // Two narrow indices share a queue word. Misaligned or padded views
       // retain the ordinary byte path so comparisons cannot cross the view.
       // A private WebGL history image can already have a verified zero
-      // suffix. Keep comparing through the last byte ever written to this
-      // buffer, including writes under a previous owner and partial uploads.
-      const acceptedEnd = sourceAttributeCallbacks && array instanceof Float32Array
+      // suffix. Include all possible nonzero words in the old residency,
+      // including writes under a previous owner and partial uploads.
+      acceptedEnd = sourceAttributeCallbacks && array instanceof Float32Array
         ? instanceHistory?.acceptedWordEnd?.(array) : undefined;
       const words = acceptedEnd === undefined ? array.byteLength / 4 : Math.max(acceptedEnd, record.shadowEnd / 4);
       const next = new Int32Array(array.buffer, array.byteOffset, words);
@@ -880,6 +886,9 @@ function createResidency(device, geometry, {
       array instanceof Float32Array && array.byteLength === array.buffer.byteLength &&
       array.byteLength === record.shadow.byteLength && ranges?.record !== record;
     writeBytes(record, from, new Uint8Array(array.buffer, array.byteOffset + from, to - from), captured, batch);
+    // The old tail is now cleared. A smaller surface need not revisit that
+    // entire interval on every replacement. Partial writes extend it again.
+    if (acceptedEnd !== undefined && !batch) record.shadowEnd = acceptedEnd * 4;
   }
   function writeBytes(record, from, bytes, captured = false, batch = null) {
     if (captured) record.shadow = new Uint8Array(bytes.buffer);
@@ -928,6 +937,7 @@ function createResidency(device, geometry, {
         shape.streams.length + shape.channels.missing.length < device.limits.maxVertexBuffers &&
         (separateColumn ??= matrix.source.byteLength >= 64 * 1024) ? matrix : null;
       let addedBytes = 0, addedCount = 0, released;
+      let ordinaryUploads = !!programHistory?.defaultVertexUpload;
       // Admission completes before any allocation, queue write, range mutation
       // or callback. An invalid later attribute cannot partly upload the frame.
       for (const entry of shape.owners.values()) {
@@ -956,7 +966,11 @@ function createResidency(device, geometry, {
         const expanded = divisor > 1 ? Math.ceil(source.length / stride) * stride * divisor * 4 : logical;
         if (!Number.isSafeInteger(expanded)) fail('LIMIT', 'Expanded attribute size exceeds the safe integer range');
         const existing = records.get(owner), size = Math.max(4, align4(expanded));
-        if (sourceAttributeCallbacks && typeof owner.onUploadCallback !== 'function') fail('SHAPE', 'Expected onUploadCallback');
+        if (sourceAttributeCallbacks) {
+          const callback = owner.onUploadCallback;
+          if (typeof callback !== 'function') fail('SHAPE', 'Expected onUploadCallback');
+          if (ordinaryUploads && callback !== programHistory.defaultVertexUpload) ordinaryUploads = false;
+        }
         if (existing) {
           if (existing.version >= owner.version && requiredBytes > existing.logicalBytes) fail('SHAPE', 'Geometry counts exceed resident storage');
           if (existing.divisor !== divisor || ((divisor > 1 || existing.divisor > 1) && existing.stride !== stride))
@@ -996,6 +1010,27 @@ function createResidency(device, geometry, {
       }
       if (sourceAttributeCallbacks && instanceHistory)
         instanceHistory.prepareRaw(shape.owners.values());
+      // Transfer same-size vertex slots before the first reader. Both live
+      // owners need independent WebGL history. Check after prepareRaw since it
+      // may decline a stream, and after ruling out hooks on *all* attributes.
+      if (addedBytes >= 64 * 1024 && ordinaryUploads && !shape.indexOwner && !current?.indexBuffer &&
+          current?.signature === shape.signature && programHistory.canReplaceBeforeDraw(lastRead)) {
+        for (const [slot, entry] of shape.streams.entries()) {
+          const {owner, source, stepMode, conversion} = entry;
+          if (records.has(owner) || released?.has(owner) || stepMode !== 'vertex' || conversion ||
+              source.elementType !== Float32Array || source.byteLength < 64 * 1024 || !programHistory.eligible(entry)) continue;
+          for (const [donor, record] of records) {
+            if (record.buffer !== current.vertexBuffers[slot] || record.releasePrivate || record.historyRevision === undefined ||
+                record.elementType !== Float32Array || record.logicalBytes !== source.byteLength || record.conversion ||
+                record.shadowStale || !restorable(donor) || shape.owners.has(donor) ||
+                programHistory.hasSelectedView(donor, shape.owners)) continue;
+            (released ??= new Map()).set(owner, donor);
+            addedBytes -= source.byteLength;
+            addedCount--;
+            break;
+          }
+        }
+      }
       if (addedBytes > maxAdditionalBytes || allocatedBytes + addedBytes > maxBytes || records.size + detached.size + addedCount > maxAttributes) fail('LIMIT', 'Geometry residency budget exceeded');
       for (const entry of shape.owners.values()) {
         const {owner, borrowed} = entry;
@@ -1479,7 +1514,7 @@ function createResidency(device, geometry, {
   }
   const handle = Object.freeze({
     update,
-    get vertexBuffer() { return current?.vertexBuffers[0] ?? null; },
+    get vertexBuffer() { return readCurrent()?.vertexBuffers[0] ?? null; },
     get vertexCount() { return current?.vertexCount ?? 0; },
     get activeCount() { return geometry?.isInstancedMesh ? geometry.count : (current?.vertexCount ?? 0); },
     get version() { return version; },
@@ -1516,7 +1551,7 @@ function createResidency(device, geometry, {
       }
     },
   });
-  registry.set(handle, {device, get geometry() { return geometry; }, live, current: () => current,
+  registry.set(handle, {device, get geometry() { return geometry; }, live, current: readCurrent,
     settled: () => settled !== null && settled === current,
     canReplaceImmutable: nextGeometry => planImmutableReplacement(nextGeometry) !== null,
     replaceImmutable});

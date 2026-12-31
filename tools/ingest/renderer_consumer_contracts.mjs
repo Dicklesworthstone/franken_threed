@@ -11,19 +11,21 @@
  * evidence/01.1/build_sha256.txt; the addon hash is from the pinned source tree.
  */
 import {createHash} from 'node:crypto';
-import {pinnedLoaderContentHash} from './pinned_renderer_builds.mjs';
+import {pinnedLoaderContentHash, pinnedMaterialXImports} from './pinned_renderer_builds.mjs';
+import {MIKKTSPACE} from './renderer_build_identity.mjs';
 import {verifiedPostProcessingSources} from './postprocessing_contracts.mjs';
 import {verifiedGpuComputationSources} from './gpu_computation_contracts.mjs';
 
 const ORBIT = 'sha256:3d79d07ecb686b4e5d93232eedab255331c1beef711e13164eaa1f68655a5f2b';
 const FIRST_PERSON = 'sha256:4f6c4bf60c8956a1201c966de1592f4f035be47b4f6fe97879a782898945992c';
+const FLY = 'sha256:8063858389f2ccd5cd6f0968562752dbab4b21a03c7a6e1dcbb5cc746fc06373';
 const MAP = 'sha256:5a686152c498914389d1503b60121f484d06f15cb4f7405c15fb6b8ddcc1bdb6';
 const CONTROL_SOURCES = new Map([
   [ORBIT, {name: 'OrbitControls', role: 'orbit'}],
   [FIRST_PERSON, {name: 'FirstPersonControls', role: 'first-person'}],
   ['sha256:aa0af1effa5c4e628c461bbb3f51a535ee99289c7350e0fab6fc6812b7fb6d8f', {name: 'DragControls', role: 'drag'}],
   ['sha256:cce95baddf589c16fea901b70f2038eca4557357937e1b03f8c76fe7ffe7457f', {name: 'TrackballControls', role: 'trackball'}],
-  ['sha256:8063858389f2ccd5cd6f0968562752dbab4b21a03c7a6e1dcbb5cc746fc06373', {name: 'FlyControls', role: 'fly'}],
+  [FLY, {name: 'FlyControls', role: 'fly'}],
   ['sha256:40d58db8018b85038939d4d8bff7112d4b8a0ad0367b37ae6f969eeee4310c25', {name: 'PointerLockControls', role: 'pointer-lock'}],
 ]);
 
@@ -64,6 +66,7 @@ export function adaptInspectorReadback(code) {
   ` + code.slice(end);
 }
 
+const MESHOPT_DECODER = 'sha256:d428e73a000057c6c94bfcedc3412d0c2dc14ca8800e88553aab05113ad2bf19';
 const KTX2_LOADER = 'sha256:3a3233ce3409443076d3414b78832e1405fcfac5ecb34d367365fd0781127d6c';
 const WORKER_POOL = 'sha256:5ac7095fd566bc9ae48376055fd66edf27cb9ebbf9e1269dc206bfd4933ae9eb';
 const KTX_PARSE = 'sha256:f40c491f6c44dde511268121f778a0050e73b1a15fd844c1ae2c78c73213eafc';
@@ -77,6 +80,7 @@ const FBX_LOADER = 'sha256:7fb8586158a2cf98477b2ee40a82ebec10a81040c70369bb17704
 const EXR_LOADER = 'sha256:1355b32a2ee1226bffd0f96558f3d21e300832813ab70d51ec971025ebc34d5d';
 const BUFFER_GEOMETRY_UTILS = 'sha256:9fb63427ce6641fa14fd0baff9cc4d1b5f9c3d85fd084bf2e90e803c44ec1797';
 const GEOMETRY_UTILS = 'sha256:649f315d948f16bf32f43b86b3d96f05c9ffe36304ca6c94cf45ea35084d9864';
+const SORT_UTILS = 'sha256:a69012ad02b7dbdfca8d5384453a3a17c4c8e7c3fbedfa3b1f948c1ef121bf99';
 const LINE_SEGMENTS_GEOMETRY = 'sha256:471f0a954a0c9c59d3d151392f424142a9164a722802f63b371971378a84a1b1';
 const LINE_GEOMETRY = 'sha256:b7ec6b0011e3b09dc72e17cfd8e8945295cb2bc8c8aa9aa19e47119680bdad7e';
 const LINE_SEGMENTS2 = 'sha256:b9f84e92c97c23ebd6b9fe216b5a1946a2d4f965ef817a459afa7f38c25ca6d2';
@@ -85,6 +89,28 @@ const WIREFRAME_GEOMETRY = 'sha256:b540ca152b38de6197849e9cc51a669f93b3ae4822c60
 const WIREFRAME = 'sha256:ae2ac3aaaa7cc00e68075e21a34663cee9ea84231eec84edb2021ceb1d438061';
 const EDGE_SPLIT_MODIFIER = 'sha256:d0a1fbdf5e3bb63e585d51a0867290ef4dc4a1118747b6790c5d2b16d48ff518';
 const TEAPOT_GEOMETRY = 'sha256:05dfda4e24db0b48a3cc9c10b54c37ca4017921bd123175b0e57d72403227cd1';
+const LOFT_GEOMETRY = 'sha256:e49b03dc9b057fe4ba1a12e3a5dabd99d28ede21ce7ea87394efedeb8b4a5e53';
+const PROBE_GENERATOR = 'sha256:e609630d1f399c79dcf4a3f8063c81cb2344a0765df1ddf6335ccca3b40ffa98';
+export const LIGHT_PROBE_GRID = 'sha256:527bfe01596762fab304ac11fa6b6b8fee501c448c28bdd74f001ecb903e2eac';
+const GRID_HELPER = 'sha256:e4d18f57d533cc1c0ae481b07471fd95c96f676feacd98c124ed212ce909ded1';
+const GRID_NODE = 'sha256:7e5cb2d05f1129232e94fd04b406af215b821a2563f1765738bc7ae680651494';
+const GRID_UTILS = 'sha256:11786b3ba83b0cc2d1e3e569ff40e7ba2e6709016da195d3813411eee3f2fc1d';
+
+// Only the pooled targets inside the pinned synchronous bake identify which
+// queued renders prepare lighting for the next animation callback.
+export function adaptLightProbeGridBake(code) {
+  if (!code.includes('this._repackProbes(') ||
+      'sha256:' + createHash('sha256').update(code).digest('hex') !== LIGHT_PROBE_GRID) return null;
+  return code.replace('const shadowStates = [];', `const shadowStates = [];
+    const firstProbeDraw = renderer.isF3DRenderer === true ? renderer._pending.length : -1;`)
+    .replace('} finally {', `if (firstProbeDraw >= 0) renderer._finishProbeBake(firstProbeDraw, scene,
+      _cubeRenderTarget, _quad, _batchTarget, renderTarget, shadowStates);
+    } finally {`);
+}
+const PROBE_HELPER = 'sha256:4661d08ccf0f14cf712a2792cd67840502b19a600745daa5c163fd738aa1eb1d';
+const RECT_AREA_HELPER = 'sha256:72b07967bcc24220fc5d5ed018f810c4a8c64a073d97c38f2160ce5ec389c1a4';
+const RECT_AREA_TEXTURES = 'sha256:6dd4043bb052594357a5eeff13dc0519f0a80b100b97ec80c12808f887897bc1';
+const TEXT_GEOMETRY = 'sha256:edf69c1cd6087c84d020156d1adbb29b40b098e4cbe8da4c0c36bbadc58dceac';
 const PCD_LOADER = 'sha256:776232b808ba62d660cbbd78b5661c8418d26479a1cdf58d66f465e21e594a1b';
 const GCODE_LOADER = 'sha256:47ae92508ba78c4148b3a3ee9182a2f47c4ca8bf3cc622d49dd29cdfb9a579c7';
 const TDS_LOADER = 'sha256:44ddcadff60e929f39bdf4aaca13b2315baea19169cfca3527507d10c77e557e';
@@ -142,6 +168,7 @@ const BAYER = 'sha256:1ceb3621b979abd8467417e4e7afc73547b40381af8d5530c572aec162
 const CRT = 'sha256:14ab41f50d2db4c12af73c283940aa8633bbf5cad007037a61e569f7ff781aab';
 const SHAPE = 'sha256:92080a3c8f3e348b757ab22360de84d3f83340f8688fefd559df12c9a7f81aea';
 const LENSFLARE_NODE = 'sha256:5359b965f3d5e5517bc902575b0d2dbce27f3fe6b544960e6eed7fc6c0e165c1';
+const LENSFLARE_MESH = 'sha256:3e5767b9a11e4ae9d4ec7d22cb9168f5abe4cb849f086bf2d833455c34620332';
 const GTAO_NODE = 'sha256:0b9caf7f92cc8ad38a796b3060a9e975da43722dffb5e5dfe7709eef9104aa4b';
 const SSAO_NODE = 'sha256:50221225f9f337028e1a2b951962e44dc9a6fbf435f86fb4361d79cc0ca8717a';
 const DEPTH_AWARE_BLUR = 'sha256:63adcf205b903ca202a0a2c3b0ed4d230ddac1e761b580e76e23ab3ed18cf80e';
@@ -163,16 +190,24 @@ const HASH_BLUR = 'sha256:864086dd94d5af61095a2d9b72ea716033b7dd247db43530bdecc5
 const SKY_MESH = 'sha256:453215002329fa8a84920045898fcb7c274795992eb6fba43576f41cfacd8585';
 const WATER_MESH = 'sha256:e2f5d0a50ac00b1c1817ea68ea43697cfb168ce30bbb9e4cc4a2b44fca23c92b';
 const WATER_2_MESH = 'sha256:c42decb79f2a73d8cd4e2c629db109f9837e5ad2d28d4ef1b5afd9998ea5e849';
+const VORONOI_NOISE = 'sha256:58d0caf9e6c52227e3696674879cbcb674ab9d049b93a24694c18c07708fcbac';
+const GROUNDED_SKYBOX = 'sha256:f94d148e9514dbc9b7a748d4500b466d04fe2438c98ba00e49723f78ba5f8519';
 const SOFT_PARTICLES = 'sha256:e79cc1a2ac697217c8ed9fbb4983fed012fb63848f96fb5fca0869676ee65eb3';
 const RAYMARCHING = 'sha256:712adf6f0a9a51b25ed142b3ca06cc9850fa971325e0c1c3708bfb555f320755';
 const OUTLINE_NODE = 'sha256:1b751d659c39f5ce4326866e92bd7cfe10de58a46aac1cd82eaa7ddc3c3676e0';
 const AFTER_IMAGE_NODE = 'sha256:58b5b54997cfffb3956487258157c1d15bf678eb6c68fb6c11f7d100ef3f0fb8';
+const STEREO_PASS = 'sha256:ef1f023a3d0c32dc5932a6781e34ceeba722274718bd4356ffe9e108418e7e60';
+const STEREO_COMPOSITE = 'sha256:73b251c115047353f9b863a3108f75dd538331e5b37190a4fe8db95ec0eeed63';
+const ANAGLYPH_PASS = 'sha256:14261befda8498cf001777f5b7bae095bccc5724f9ea2d89afce48dda19eb324';
+const PARALLAX_BARRIER_PASS = 'sha256:97edb8f2e077dac196c6ae8ecde5ac8c57fca57b5475e3447b9c0e40c4367908';
+const CAMERA_UTILS = 'sha256:9d3fd8e3dbc94f50a45acf41b18a8f1d14254af403e90a19573036d127567def';
 const SSAA_PASS_NODE = 'sha256:af5a9246db4c2a39b87231484bb92bb20b045694239b36d0cea4aa6cddf17a07';
 const DOT_SCREEN_NODE = 'sha256:8f05aa6cbf59724be69219d7ea7e5752995d31a5c41236a7f5550dbbf550096d';
 const RGB_SHIFT_NODE = 'sha256:c593c1a46d1499c29049eefbf7fadfa26255abc53fad187696c5b414dd5cd68c';
 const DEPTH_OF_FIELD_NODE = 'sha256:75081516df37524dc5f2c4f328c7f6b969f9e6374fec3d0d94fccde74d98be02';
 const ULTRA_HDR_LOADER = pinnedLoaderContentHash('UltraHDRLoader');
 const HDR_LOADER = pinnedLoaderContentHash('HDRLoader');
+const FONT_LOADER = pinnedLoaderContentHash('FontLoader');
 const SUN_LIGHT = 'sha256:b5ac54e816c3e8231c1b52009b950f26f03f5ed28b6119a8e7940e052f417996';
 const SUN_LIGHT_NODE = 'sha256:9a065585b0891f293e8a4cd18647cbf24c098443894f92e79c5ac8eee74fdb83';
 const SUN_LIGHT_SHADOW = 'sha256:fd3ecd1e7d426813607f2829a1f767c0473ddbf3b3507d1cc9cca888a6839e31';
@@ -183,11 +218,17 @@ const SKELETON_UTILS = 'sha256:b1632a703206c3d830de9fcbe515696770d04b71a15ee6b50
 // Verify each resolved edge, including both shadow implementations and the
 // loader's helper imports. The Inspector and the scene must share Three/TSL.
 const threeImport = ['three', WEBGPU];
+const ktx2Helpers = [
+  ['../utils/WorkerPool.js', WORKER_POOL], ['../libs/ktx-parse.module.js', KTX_PARSE],
+  ['../libs/zstddec.module.js', ZSTDDEC], ['../math/ColorSpaces.js', COLOR_SPACES],
+];
 const nodeImports = [['three/webgpu', WEBGPU], ['three/tsl', TSL]];
 const tslFirstImports = [['three/tsl', TSL], ['three/webgpu', WEBGPU]];
 const specularHelpers = ['../utils/SpecularHelpers.js', SPECULAR_HELPERS];
 const INSPECTOR_ADDONS = new Map([
+  ...pinnedMaterialXImports(), [MIKKTSPACE, []],
   [WEBGPU_CAPABILITY, []],
+  [SORT_UTILS, []],
   [SIMPLEX_NOISE, []],
   [FLAKES_TEXTURE, []],
   [TWEEN, []],
@@ -195,8 +236,10 @@ const INSPECTOR_ADDONS = new Map([
   ...[BLOOM_NODE, GAUSSIAN_BLUR_NODE, FXAA_NODE, SMAA_NODE, CHROMATIC_ABERRATION_NODE, SOBEL_OPERATOR_NODE,
     SKY_MESH, WATER_MESH, WATER_2_MESH, OUTLINE_NODE, PIXELATION_PASS_NODE, AFTER_IMAGE_NODE, SSAA_PASS_NODE, DOT_SCREEN_NODE,
     RGB_SHIFT_NODE, TRANSITION_NODE, SSGI_NODE, LUT_3D_NODE, SSS_NODE, GODRAYS_NODE, BILATERAL_BLUR_NODE, RETRO_PASS_NODE,
-    GTAO_NODE, LENSFLARE_NODE]
+    GTAO_NODE, LENSFLARE_NODE, LENSFLARE_MESH, PROBE_HELPER, GRID_HELPER, GRID_NODE]
     .map(hash => [hash, nodeImports]),
+  [GRID_UTILS, [threeImport]],
+  [LIGHT_PROBE_GRID, [...nodeImports, ['../tsl/lighting/LightProbeGridNode.js', GRID_NODE], ['./LightProbeGridUtils.js', GRID_UTILS]]],
   [BAYER, [threeImport, ['three/tsl', TSL]]],
   [CRT, [['three/tsl', TSL], ['./Shape.js', SHAPE]]],
   [SSAO_NODE, [...nodeImports, ['./depthAwareBlur.js', DEPTH_AWARE_BLUR]]],
@@ -205,13 +248,19 @@ const INSPECTOR_ADDONS = new Map([
     ['./boxBlur.js', BOX_BLUR], ['./ImportanceSampledEnvironment.js', IMPORTANCE_SAMPLED_ENVIRONMENT]]],
   [TEMPORAL_REPROJECT_NODE, [...tslFirstImports, specularHelpers]],
   [RECURRENT_DENOISE_NODE, [...tslFirstImports, ['../utils/RNoise.js', R_NOISE], specularHelpers]],
+  [STEREO_PASS, [['three/webgpu', WEBGPU]]],
+  [STEREO_COMPOSITE, nodeImports],
+  [CAMERA_UTILS, [threeImport]],
+  [ANAGLYPH_PASS, [...nodeImports, ['./StereoCompositePassNode.js', STEREO_COMPOSITE], ['../../utils/CameraUtils.js', CAMERA_UTILS]]],
+  [PARALLAX_BARRIER_PASS, [...nodeImports, ['./StereoCompositePassNode.js', STEREO_COMPOSITE]]],
   [SHARPEN_NODE, nodeImports],
   [DEPTH_OF_FIELD_NODE, [...nodeImports, ['./GaussianBlurNode.js', GAUSSIAN_BLUR_NODE]]],
   [TRAA_NODE, [...nodeImports, ['../utils/TAAUtils.js', TAA_UTILS]]],
   ...[TAA_UTILS, BOX_BLUR, MOTION_BLUR, RADIAL_BLUR, HASH_BLUR, SOFT_PARTICLES, DEPTH_AWARE_BLEND, DEPTH_AWARE_BLUR,
-    SHAPE, R_NOISE, SPECULAR_HELPERS, RAYMARCHING]
+    SHAPE, R_NOISE, SPECULAR_HELPERS, RAYMARCHING, GROUNDED_SKYBOX, VORONOI_NOISE]
     .map(hash => [hash, [['three/tsl', TSL]]]),
-  [FFLATE, []],
+  [FFLATE, []], [MESHOPT_DECODER, []], [WORKER_POOL, []], [KTX_PARSE, []], [ZSTDDEC, []],
+  [KTX2_LOADER, [threeImport, ...ktx2Helpers]],
   [TERRAIN_GENERATOR, [threeImport, ...nodeImports, ['../math/ImprovedNoise.js', IMPROVED_NOISE]]],
   [FOREST_GENERATOR, [threeImport, ...nodeImports, ['../math/ImprovedNoise.js', IMPROVED_NOISE],
     ['../utils/BufferGeometryUtils.js', BUFFER_GEOMETRY_UTILS]]],
@@ -220,13 +269,14 @@ const INSPECTOR_ADDONS = new Map([
   [LINE_GEOMETRY, [['./LineSegmentsGeometry.js', LINE_SEGMENTS_GEOMETRY]]],
   [LINE_SEGMENTS2, [['three/webgpu', WEBGPU], ['../LineSegmentsGeometry.js', LINE_SEGMENTS_GEOMETRY]]],
   [LINE2, [['three/webgpu', WEBGPU], ['./LineSegments2.js', LINE_SEGMENTS2], ['../LineGeometry.js', LINE_GEOMETRY]]],
-  ...[ORBIT, FIRST_PERSON, IMPROVED_NOISE, TEAPOT_GEOMETRY, ROUNDED_BOX_GEOMETRY, BUFFER_GEOMETRY_UTILS,
-    ULTRA_HDR_LOADER, HDR_LOADER,
+  ...[ORBIT, FIRST_PERSON, FLY, IMPROVED_NOISE, TEAPOT_GEOMETRY, LOFT_GEOMETRY, ROUNDED_BOX_GEOMETRY, BUFFER_GEOMETRY_UTILS,
+    ULTRA_HDR_LOADER, HDR_LOADER, FONT_LOADER, COLOR_SPACES, RECT_AREA_HELPER, RECT_AREA_TEXTURES, PROBE_GENERATOR,
     pinnedLoaderContentHash('PLYLoader'), pinnedLoaderContentHash('IESLoader'), pinnedLoaderContentHash('OBJLoader'),
     pinnedLoaderContentHash('LUTCubeLoader'), pinnedLoaderContentHash('LUT3dlLoader'), pinnedLoaderContentHash('LUTImageLoader'),
     pinnedLoaderContentHash('DRACOLoader'), NURBS_UTILS, ROOM_ENVIRONMENT, SKELETON_UTILS, SUN_LIGHT_SHADOW]
     .map(hash => [hash, [threeImport]]),
   [pinnedLoaderContentHash('HDRCubeTextureLoader'), [threeImport, ['../loaders/HDRLoader.js', HDR_LOADER]]],
+  [TEXT_GEOMETRY, [threeImport, ['../loaders/FontLoader.js', FONT_LOADER]]],
   [GLTF_LOADER, [threeImport, ['../utils/BufferGeometryUtils.js', BUFFER_GEOMETRY_UTILS], ['../utils/SkeletonUtils.js', SKELETON_UTILS]]],
   [SUN_LIGHT, [threeImport, ['./SunLightShadow.js', SUN_LIGHT_SHADOW]]],
   [SUN_LIGHT_NODE, [...nodeImports, ['./SunShadowNode.js', SUN_SHADOW_NODE]]],
@@ -298,18 +348,26 @@ export function inspectorRendererContract(graph) {
   // Keep that path confined to the existing forward canvas contract.
   const inspectorCompute = entry.renderer_construction_sites[0].force_webgl === false;
   const webgpuNamespaces = new Set(), tslVec3 = new Set();
+  const probeImports = new Map([[PROBE_GENERATOR, 'LightProbeGenerator'], [LIGHT_PROBE_GRID, 'LightProbeGrid'],
+    [GRID_HELPER, 'LightProbeGridHelper']]);
+  const probeBindings = new Map();
   if (inspectorCompute) for (const edge of imports) {
     const hash = callers.get(edge.resolved_id)?.content_hash;
     for (const binding of edge.imported_bindings) {
+      if (probeImports.has(hash)) probeBindings.set(hash, probeBindings.has(hash) ? null : binding);
       if (hash === WEBGPU && binding.type === 'namespace') webgpuNamespaces.add(binding.local);
+      if (hash === MIKKTSPACE && binding.type === 'namespace') contract.namespaces.set(binding.local, 'mikktspace');
       if (hash === TSL && binding.imported === 'vec3') tslVec3.add(binding.local);
-      if (hash === TSL && ['texture', 'mrt', 'output', 'normalWorld'].includes(binding.imported))
+      if (hash === TSL && ['texture', 'mrt', 'output', 'normalWorld', 'pass'].includes(binding.imported))
         contract.bindings.set(binding.local, 'tsl-' + binding.imported);
     }
     const name = hash === SUN_LIGHT ? 'SunLight' : hash === SUN_LIGHT_NODE ? 'SunLightNode' : null;
     if (name) for (const binding of edge.imported_bindings)
       if (binding.imported === name) contract.bindings.set(binding.local, name);
   }
+  // A second name or namespace could replace a retained method through an alias.
+  for (const [hash, binding] of probeBindings) if (binding?.imported === probeImports.get(hash))
+    contract.bindings.set(binding.local, binding.imported);
   return {entry, callers, contract: {...contract, inspectors: true, inspectorUI: true, inspectorCompute, webgpuNamespaces, tslVec3}};
 }
 
@@ -324,7 +382,7 @@ export const QUAD_MESH_EXPORTS = new Set(['QuadMesh']);
 // DecalGeometry: `new this.constructor`, FBXLoader: `Object.assign(userData)`) cannot
 // violate retained consumer contracts when hash and every resolved dependency are verified.
 const PURE_ADDON_SOURCES = new Map([
-  ['sha256:a69012ad02b7dbdfca8d5384453a3a17c4c8e7c3fbedfa3b1f948c1ef121bf99', {name: 'SortUtils', maxImports: 0}],
+  [SORT_UTILS, {name: 'SortUtils', maxImports: 0}],
   ['sha256:86c8384e269b75a21d502d438e3f0dc2e09dc61b6e6da6b81947f5b119112bf8', {name: 'OBJLoader', maxImports: 1}],
   [WORKER_POOL, {name: 'WorkerPool', maxImports: 0}],
   [KTX_PARSE, {name: 'ktx-parse', maxImports: 0}],
@@ -484,10 +542,7 @@ export function verifiedRendererConsumerContracts(modules, {externalModules = []
     if (mod.content_hash !== KTX2_LOADER || mod.static_imports.length !== 5) continue;
     const expected = new Map([
       ['three', rid => bases.has(rid)],
-      ['../utils/WorkerPool.js', rid => pureAddons.has(rid) && modules.get(rid)?.content_hash === WORKER_POOL],
-      ['../libs/ktx-parse.module.js', rid => pureAddons.has(rid) && modules.get(rid)?.content_hash === KTX_PARSE],
-      ['../libs/zstddec.module.js', rid => pureAddons.has(rid) && modules.get(rid)?.content_hash === ZSTDDEC],
-      ['../math/ColorSpaces.js', rid => pureAddons.has(rid) && modules.get(rid)?.content_hash === COLOR_SPACES],
+      ...ktx2Helpers.map(([name, hash]) => [name, rid => pureAddons.has(rid) && modules.get(rid)?.content_hash === hash]),
     ]);
     const seen = new Set();
     if (mod.static_imports.every(req => {

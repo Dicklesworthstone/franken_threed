@@ -100,7 +100,8 @@ export function createThreeNodeBundles(three, {maxEntries = 16384, maxBytes = 64
       // Generated streams install into private views only. Freeze all streams
       // at the same upload boundary, before ordinary NodeFrame updates.
       attributes?.install();
-      return geometry.capture(view, renderId, inputs?.map(input => input.name) ?? null, captureIndexAttribute, held, owner,
+      const names = recorded ? null : inputs?.map(input => input.name) ?? null;
+      return geometry.capture(view, renderId, names, captureIndexAttribute, held, owner,
         ambientNormal, recorded, packetRange, fillIndex);
     },
     commit(selection, draws, version = selection.group.version) {

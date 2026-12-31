@@ -8,7 +8,7 @@ import * as walk from 'acorn-walk';
 import commonjs from '@rollup/plugin-commonjs';
 import MagicString from 'magic-string';
 import {createDynamicImportClassifier, isIdentifierShadowedAtAncestors} from './ast_analyzer.mjs';
-import {buildHash, buildName} from './renderer_build_identity.mjs';
+import {buildHash, buildName, MIKKTSPACE} from './renderer_build_identity.mjs';
 
 const ENTRY = '\0f3d-commonjs-entry:';
 const JSON_ENTRY = '\0f3d-commonjs-json:';
@@ -45,7 +45,9 @@ export function commonjsFormat(url, sources, {sourceType = 'module', required = 
       (url.startsWith(INGEST) || url.startsWith(COMPAT));
     // Free CJS names may be Unicode-escaped. Any possible occurrence (even
     // in a comment) leaves binding and shadowing decisions to Acorn.
-    if ((pin && source.contentHash === 'sha256:' + pin) ||
+    // The pinned MikkTSpace ESM uses module.require('util') only when the
+    // host lacks TextDecoder. Preserve that branch and its embedded Wasm.
+    if (source.contentHash === MIKKTSPACE || (pin && source.contentHash === 'sha256:' + pin) ||
         (runtime && !/\\u|\b(?:require|module|exports)\b/.test(source.code))) {
       cache.set(key, 'module');
       return 'module';

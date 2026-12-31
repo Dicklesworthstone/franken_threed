@@ -15,7 +15,7 @@ import { rollup } from "rollup";
 
 import { analyzeModuleAst, createDynamicImportClassifier, classifyImportType, moduleUrlAsset, parseModuleSource } from "./ast_analyzer.mjs";
 import { verifiedInspectorExtensionImports } from "./inspector_extension_imports.mjs";
-import { adaptInspectorReadback } from "./renderer_consumer_contracts.mjs";
+import { adaptInspectorReadback, adaptLightProbeGridBake, LIGHT_PROBE_GRID } from "./renderer_consumer_contracts.mjs";
 import { htmlContextTags, parseHtmlEntries, parseTagAttributes } from "./html_parser.mjs";
 import { normalizeDocumentRoot, resolveDocumentUrl, documentRelativePath, isRootRelativeDocumentUrl } from "./document_urls.mjs";
 import { numericKernelRollupPlugin } from "./numeric_rollup.mjs";
@@ -51,22 +51,14 @@ import {
  * @returns {string}
  */
 function getModuleDir(id, fallbackBaseUrl) {
-  let cleanId = id;
-  const hashIdx = cleanId.indexOf("#");
-  if (hashIdx !== -1) cleanId = cleanId.slice(0, hashIdx);
-  const qIdx = cleanId.indexOf("?");
-  if (qIdx !== -1) cleanId = cleanId.slice(0, qIdx);
-
-  if (cleanId.startsWith("file://")) {
-    return path.dirname(urlToFilePath(cleanId));
-  }
-  if (path.isAbsolute(cleanId)) {
-    return path.dirname(cleanId);
-  }
-  if (fallbackBaseUrl) {
-    const cleanBase = fallbackBaseUrl.split(/[?#]/)[0];
-    if (cleanBase.startsWith("file://")) return path.dirname(urlToFilePath(cleanBase));
-    if (path.isAbsolute(cleanBase)) return path.dirname(cleanBase);
+  for (const value of [id, fallbackBaseUrl]) {
+    if (!value) continue;
+    // An inline module inherits the document base, which can already be a
+    // directory. fileURLToPath drops search and hash but keeps its final slash.
+    const local = value.startsWith("file://") ? urlToFilePath(value) : value.split(/[?#]/, 1)[0];
+    if (path.isAbsolute(local)) {
+      return local.endsWith(path.sep) || local.endsWith("/") ? local : path.dirname(local);
+    }
   }
   return process.cwd();
 }
@@ -1384,7 +1376,7 @@ const RENDERER_FACTORIES = {
  * @returns {import('rollup').Plugin}
  */
 export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTransforms = [], gpuComputationTransforms = [], visualPreset = "parity", forwardStudio = false, visualStaging, agxLook, dof = null, renderScale, idleRefine, shaderF16, adaptiveGovernor, motionBlur, hizCulling, skyBackdrop = false,
-  privateForwardCanvas = false,
+  privateForwardCanvas = false, applicationModules,
   rustCoreModuleUrl = null, rustDevice = false, rustTransformBatches = false, rustMarchingCubesFields = false, rustSkeletonPalettes = false,
   rustActionSamples = false,
   eulerUpdates = false, instancedMatrixUpdates = false, rustInstanceBounds = false, marchingCubes = false,
@@ -1438,6 +1430,8 @@ const f3dOcclusion = import.meta.f3dDracoOcclusion;
       }
       const inspector = adaptInspectorReadback(code);
       if (inspector !== null) return {code: inspector, map: null};
+      const gridBake = adaptLightProbeGridBake(code);
+      if (gridBake !== null) return {code: gridBake, map: null};
       if (passes.has(id)) return {code: transformThreePostProcessing(code, passes.get(id)), map: null};
       if (computations.has(id)) return {code: transformThreeGpuComputation(code, computations.get(id)), map: null};
       const sites = sourceSites.get(id);
@@ -1556,6 +1550,10 @@ export function loadRustCore() {
         ? 'animationActionDiagnostics: (Action = F3D_THREE.AnimationAction) => animationActionDiagnostics(Action), '
         : read + ', ').join('');
       const probe = probeAdapter && name === "WebGLRenderer";
+      // At 12³, six faces and one projection per probe plus atlas padding
+      // and shadows exceed the regular FIFO. Keep capture byte limits intact.
+      const gridArg = name === "WebGPURenderer" && Object.values(applicationModules ?? {})
+        .some(mod => mod.content_hash === LIGHT_PROBE_GRID) ? ", maxPendingRenders: 16384" : "";
       return (
         (codec && name === "WebGLRenderer" ? `import { inflateSync } from ${JSON.stringify(codecId)};\n` : "") +
         `export * from ${upstream};\n` +
@@ -1566,7 +1564,7 @@ export function loadRustCore() {
         (probe ? `import { probeWebGLHost } from ${JSON.stringify(THREE_RENDERER_URL)};
 const firstAdapter = await probeWebGLHost();
 ` : "") +
-        `export const ${name} = ${probe ? "firstAdapter === null ? F3D_THREE.WebGLRenderer : " : ""}${factory}(F3D_THREE, { ${probe ? "firstAdapter, " : ""}${counterArgs}exactBackend: F3D_THREE.${name}, scene: { texture: { maxTextureBytes: 1024 * 1024 * 1024 } }${presetArg}${rustArg}${runtimeArg}${shaderArg} });\n` +
+        `export const ${name} = ${probe ? "firstAdapter === null ? F3D_THREE.WebGLRenderer : " : ""}${factory}(F3D_THREE, { ${probe ? "firstAdapter, " : ""}${counterArgs}exactBackend: F3D_THREE.${name}, scene: { texture: { maxTextureBytes: 1024 * 1024 * 1024 } }${gridArg}${presetArg}${rustArg}${runtimeArg}${shaderArg} });\n` +
         // PMREM needs renderer internals; new-backend renderers get the
         // environment-capture substitute, any other renderer the upstream class.
         `export const PMREMGenerator = createPMREMGeneratorClass(F3D_THREE, { exactBackend: F3D_THREE.PMREMGenerator });\n`

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {createGpuCanvasTarget, GpuCanvasError} from './gpu_canvas.mjs';
+import {createGpuCanvasTarget, deferCanvasClear, submitCanvasDraw, GpuCanvasError} from './gpu_canvas.mjs';
 
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return {promise, resolve, reject}; };
 const tick = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
@@ -331,6 +331,40 @@ for (const sampleCount of [1, 4]) test(`callback history retains color/depth/ste
   }
   assert.equal(target.diagnostics.attachmentBytes, initialCost + 16 * 8 * 4);
   target.dispose(); assert.ok(f.textures.every(t => t.destroyed === 1));
+});
+
+for (const sampleCount of [1, 4]) test(`only submitted full clears initialize GL history (${sampleCount}x)`, () => {
+  const f = fixture(), target = createGpuCanvasTarget(f.device, f.canvas,
+    {frameHistory: true, glHistoryRows: true, srgbView: false, sampleCount, depthFormat: 'depth24plus-stencil8'});
+  const render = (mode, frameToken = {}) => {
+    const start = f.calls.length;
+    target.withFrame((frame, texture, depth) => {
+      deferCanvasClear(texture);
+      const pass = {colorAttachments: [{view: frame.colorView, resolveTarget: frame.resolveTarget,
+        loadOp: mode === 'color' ? 'load' : 'clear', storeOp: 'store'}],
+        depthStencilAttachment: {view: frame.depthView, depthLoadOp: mode === 'depth' ? 'load' : 'clear',
+          depthStoreOp: 'store', stencilLoadOp: mode === 'stencil' ? 'load' : 'clear', stencilStoreOp: 'store'}};
+      if (mode === 'copy') texture();
+      if (mode === 'read-depth') depth();
+      if (mode === 'refused') throw Error('failed before submission');
+      const queue = mode === 'rejected' ? {submit() { throw Error('submit rejected'); }} : f.device.queue;
+      submitCanvasDraw(queue, [['scene']], pass);
+      if (mode === 'after') throw Error('failed after submission');
+    }, {lazy: true, frameToken});
+    return f.calls.slice(start).map(call => call[0]).filter(kind => ['initialize', 'scene', 'present'].includes(kind));
+  };
+  const token = {};
+  assert.deepEqual(render('clear', token), ['scene', 'present']);
+  assert.deepEqual(render('color', token), ['scene', 'present'], 'same callback loads the submitted color');
+  for (const mode of ['color', 'depth', 'stencil', 'copy', 'read-depth'])
+    assert.deepEqual(render(mode), ['initialize', 'scene', 'present'], mode);
+  for (const [mode, error] of [['refused', /before submission/], ['rejected', /submit rejected/], ['after', /after submission/]]) {
+    const before = count(f, 'initialize');
+    assert.throws(() => render(mode), error);
+    assert.equal(count(f, 'initialize') - before, mode === 'after' ? 0 : 1, mode);
+    assert.deepEqual(render('clear'), ['scene', 'present'], 'later borrows cannot commit a failed clear');
+  }
+  target.dispose();
 });
 
 test('callback history allocation and token changes remain lazy through failed preflight and depth-only borrows', () => {

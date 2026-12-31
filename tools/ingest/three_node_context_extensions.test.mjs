@@ -4,6 +4,7 @@ import * as T from '../../upstream/three.js/src/Three.WebGPU.js';
 import SourceRenderObjects from '../../upstream/three.js/src/renderers/common/RenderObjects.js';
 import SourceNodeManager from '../../upstream/three.js/src/renderers/common/nodes/NodeManager.js';
 import {createThreeNodePrograms} from './three_node_program.mjs';
+import {inspectThreeLightingContext} from './three_node_passes.mjs';
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
@@ -60,7 +61,7 @@ function fixture(t, family = 'MeshStandard', ownership = 'inherited') {
   renderer.backend.createNodeBuilder = object => new T.WGSLNodeBuilder(object, renderer);
   if (ownership === 'registered') renderer.library.addMaterial(Extension, 'ContextApplication');
   const geometrySetup = ownership.endsWith('-geometry');
-  const material = new (geometrySetup ? T[family + 'NodeMaterial'] : ownership === 'registered' ? Application : ownership === 'custom-key' ? T[family + 'Material'] : Extension)();
+  const material = new (geometrySetup || ownership === 'plain' ? T[family + 'NodeMaterial'] : ownership === 'registered' ? Application : ownership === 'custom-key' ? T[family + 'Material'] : Extension)();
   const computation = geometrySetup ? geometryCompute(material, ownership, trace) : null;
   // These paired builder probes compare source construction and uniform
   // lifetimes; the public scene-pass cases below submit the compute work.
@@ -267,6 +268,45 @@ test(`${ownership} highPrecision contexts retain source matrix lifetimes at larg
   f.capture(item, ordinary); assert.deepEqual(accepted.uniforms, saved);
   f.renderer.highPrecision = true; f.renderer.contextNode.needsUpdate = true;
   const restored = f.compare(item); assert.match(restored.descriptor.vertex, /highpModelViewMatrix/); f.capture(item, restored);
+});
+
+test('material node overrides select the source flow once and retain live inputs across draws', t => {
+  const f = fixture(t, 'MeshBasic', 'plain'), item = f.add();
+  const input = N.uniform(new T.Vector3(.125, .375, .625)).setName('resolvedNormal');
+  const child = N.overrideNodes([[N.normalView, builder => {
+    assert.equal(builder.object, item.object); f.trace.push('normal'); return input;
+  }], [N.positionView, null]]);
+  f.material.contextNode = N.overrideNode(N.normalView, () => assert.fail('child override takes precedence'), child);
+  f.material.colorNode = N.vec4(N.normalView, 1);
+  f.programs.inspect(f.material, item.object, f.context(item));
+  assert.deepEqual(f.trace, []);
+  const first = f.compare(item);
+  assert.match(first.descriptor.fragment, /resolvedNormal/);
+  const sent = f.capture(item, first), saved = sent.uniforms.map(bytes => bytes.slice());
+  input.value.x = .875; f.renderer.info.calls++;
+  assert.equal(f.compare(item).descriptor, first.descriptor);
+  assert.ok(values(f.capture(item, first)).includes(.875));
+  assert.deepEqual(sent.uniforms, saved);
+  f.material.contextNode = N.overrideNode(N.normalView, N.vec3(.75, .25, .5));
+  f.material.needsUpdate = true; f.renderer.info.calls++;
+  const next = f.compare(item);
+  assert.doesNotMatch(next.descriptor.fragment, /resolvedNormal/); f.capture(item, next);
+});
+
+test('override context keys track target and hook identity without invoking authored code', () => {
+  const inspect = node => inspectThreeLightingContext(T, node);
+  const hook = () => assert.fail('inspection executed an override');
+  const node = N.overrideNode(N.positionView, hook), map = node.value.overrideNodes;
+  const initial = inspect(node); assert.equal(inspect(node), initial);
+  map.set(N.positionView, null); const disabled = inspect(node); assert.notEqual(initial, disabled);
+  map.set(N.positionView, () => N.positionView); assert.notEqual(inspect(node), initial);
+  map.clear(); map.set(N.normalView, hook); assert.notEqual(inspect(node), initial);
+  const custom = Object.defineProperty(new Map(), 'entries', {get: hook});
+  const changed = N.overrideNode(N.normalView, hook); changed.getFlowContextData = hook;
+  for (const invalid of [N.context({overrideNodes: map}), changed,
+    ...[custom, Object.create(Map.prototype), new Map([[{}, hook]]), new Map([[N.positionView, 1]])]
+      .map(entries => new T.OverrideContextNode(entries))])
+    assert.throws(() => inspect(invalid), {code: 'THREE_NODE_PROGRAM_GRAPH'});
 });
 
 test('context admission retains unsupported-field, accessor and material-context boundaries before callbacks', t => {

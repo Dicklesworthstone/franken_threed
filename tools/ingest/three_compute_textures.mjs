@@ -882,7 +882,10 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       // dataReady gates an upload, not the lifetime of a paint callback.
       if (element) replacement.element = {...element, requested: record?.element?.requested};
       const pixels = replacement.pixels;
-      try { watch(original); }
+      try {
+        if (shape.nativeAllocation === 'default') sourcePool().bindDefault(replacement.texture, shape, privateDestination);
+        watch(original);
+      }
       catch (error) {
         if (pixels.refs === 0) pixels.disposeImages?.();
         if (pixels.detachedTexture) syncPool();
@@ -1376,13 +1379,17 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       }
       if (changed) syncPool();
     },
-    preparation(snapshots) {
+    preparation(snapshots, allowTargetWait = false) {
       const pending = new Set();
       for (const snapshot of snapshots) if (leases.has(snapshot)) {
         validate(snapshot);
         const pixels = snapshot.record.pixels;
         if (pixels.readyState === 'failed') throw pixels.readyError;
         if (pixels.readyState === 'pending') pending.add(pixels.ready);
+      }
+      if (allowTargetWait) {
+        const capacity = targetInputs?.preparation(snapshots);
+        if (capacity) pending.add(capacity);
       }
       if (!pending.size) return null;
       const ready = Promise.all(pending).then(() => {});

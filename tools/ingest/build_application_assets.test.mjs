@@ -287,6 +287,26 @@ test("declared document root keeps nested HTML, root assets and retained modules
   app.state.count = 9; assert.equal((await app.later()).state, shared.state); assert.equal(shared.state.count, 9);
 });
 
+for (const base of ["../site/?edition=2#section", "/site/current.html?edition=2#section"])
+  test(`inline import.meta.url resolves assets against ${base} after relocation`, async () => {
+    const f = fixture({
+      "pages/demo.html": `<base href="${base}"><script type="module">
+        export const bytes = new URL("./bytes.bin?v=1#mesh", import.meta.url);
+      </script>`,
+      "site/bytes.bin": "selected bytes",
+      "bytes.bin": "wrong parent",
+      "pages/bytes.bin": "wrong document directory",
+    });
+    const built = await buildApplication(path.join(f.source, "pages/demo.html"), f.out, {documentRoot: f.source});
+    const moved = path.join(f.root, "deployed");
+    fs.renameSync(f.out, moved);
+    fs.renameSync(f.source, path.join(f.root, "source-unavailable"));
+    const {bytes} = await import(pathToFileURL(path.join(moved, built.entryFiles[0])).href);
+    assert.equal(bytes.search, "?v=1");
+    assert.equal(bytes.hash, "#mesh");
+    assert.equal(fs.readFileSync(bytes, "utf8"), "selected bytes");
+  });
+
 for (const base of ["/site/", "/site/current.html?edition=2#section"])
   test(`declared document root preserves ${base} as the effective base after relocation`, async () => {
     const f = fixture({

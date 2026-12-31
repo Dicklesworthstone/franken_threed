@@ -122,7 +122,9 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
     if (shape.sampleType === 'unfilterable-float' && [magFilter, minFilter, mipmapFilter].includes('linear'))
       fail('SAMPLER', 'Linear float32 framebuffer sampling requires float32-filterable');
     return Object.freeze({magFilter, minFilter, mipmapFilter, addressModeU, addressModeV,
-      lodMaxClamp: useMips ? shape.mipLevelCount - 1 : 0,
+      // r186 WebGPU leaves LOD selection to the view. Clamping to zero also
+      // forces magnification on a one-level copy with a distinct min filter.
+      lodMaxClamp: webgl ? (useMips ? shape.mipLevelCount - 1 : 0) : 32,
       maxAnisotropy: [magFilter, minFilter, mipmapFilter].every(value => value === 'linear') ? Math.min(16, Math.floor(texture.anisotropy)) : 1});
   }
   function bindingLayout(binding, shape) {

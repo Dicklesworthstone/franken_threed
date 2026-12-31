@@ -251,6 +251,7 @@ import {canRecycleNodeBindings, createAnimationRenderBundleCache, encodeAnimatio
 import {createProgramMeshes} from "./animation_program_mesh.mjs";
 import {createThreeNodeProgramMeshes} from "./three_node_program_gpu.mjs";
 import {subscribeGpuDeviceLoss, waitForGpuWork} from "./gpu_device_loss.mjs";
+import {submitCanvasDraw} from "./gpu_canvas.mjs";
 import {createAnimationColorTargetProfile} from "./animation_color_target.mjs";
 import {inspectGpuRenderTargetColors} from "./gpu_render_target.mjs";
 import {snapshotAnimationRaster, snapshotAnimationRasterUse, hasAnimationStencil,
@@ -2398,7 +2399,7 @@ function integer(value, min, max, label) {
     fail("ANIMATION_RENDER_RANGE", `Invalid ${label}`);
   return value;
 }
-function array(value, length, label) {
+function arrayStorage(value, length, label) {
   if ((!Array.isArray(value) && !ArrayBuffer.isView(value)) || value.length !== length)
     fail("ANIMATION_RENDER_SHAPE", `Invalid ${label} shape`);
   if (ArrayBuffer.isView(value)) {
@@ -2410,6 +2411,9 @@ function array(value, length, label) {
       fail("ANIMATION_RENDER_STORAGE", `${label} is detached`);
     }
   }
+}
+function array(value, length, label) {
+  arrayStorage(value, length, label);
   for (let i = 0; i < length; i++) finite(value[i], label);
   return value;
 }
@@ -3224,6 +3228,11 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
   // Forward Studio can start with only a sky or program draws. These use
   // their own bindings. Aerial MRT still binds the fixed arena per frame.
   const deferFixed = deferDrawArena && (visualQuality === null || (visualQuality.forwardStudio === true && !aerialBlendEnabled));
+  // A small first scene (often a loading frame) may never draw another fixed
+  // mesh. Only grow where every preceding encoder has already been submitted.
+  // Joined visual passes must keep their original bindings through submission.
+  let drawBufferBytes = deferFixed && visualQuality === null && !mrtGbuffer
+    ? stride * Math.min(maxDraws, Math.max(1, Math.floor(65536 / stride))) : arenaBytes;
   const hasPalette = fixedMaterials.length > 0;
   function compilePipelines(variantKey) {
     const [variant, geometryKey] = variantKey.split("~");
@@ -3241,8 +3250,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       const layout = device.createBindGroupLayout({label, entries: [{binding: 0,
         visibility: VERTEX_STAGE | FRAGMENT_STAGE,
         buffer: {type: "uniform", hasDynamicOffset: true, minBindingSize: packetBytes}}, ...fogLayoutEntries(), ...aerialLayoutEntries(), ...pennerSssLayoutEntries()]});
-      const group = device.createBindGroup({label, layout, entries: [{binding: 0,
-        resource: {buffer: uniformBuffer, size: packetBytes}}, ...fogBindingEntries(), ...aerialBindingEntries(), ...pennerSssBindingEntries()]});
+      const group = drawGroup(layout, packetBytes);
       instanceUniformLayout = layout; instanceBindGroup = group;
     }
     const drawLayout = nativeInstances && instancing ? instanceUniformLayout : uniformLayout;
@@ -3653,15 +3661,33 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         channels: {normal: true, tangent: false, uv: true, colorSize}}, "lit-opaque-front-state-11-");
     }).catch(() => { /* Real registration still creates and validates its own layouts on a miss. */ });
   }
-  function allocateDrawArena() {
-    staged = new Float32Array(arenaBytes / 4);
-    uniformBuffer = remember(device.createBuffer({
-      label, size: arenaBytes, usage: UNIFORM | (instancing ? STORAGE : 0) | COPY_DST,
-    }), arenaBytes);
-    bindGroup = device.createBindGroup({label, layout: uniformLayout, entries: [
-      {binding: 0, resource: {buffer: uniformBuffer, size: instancing ? arenaBytes : packetBytes}},
+  function drawGroup(layout, size) {
+    return device.createBindGroup({label, layout, entries: [
+      {binding: 0, resource: {buffer: uniformBuffer, size}},
       ...fogBindingEntries(), ...aerialBindingEntries(), ...pennerSssBindingEntries(),
     ]});
+  }
+  function allocateDrawBuffer() {
+    // Reserve the full page against maxBytes so later mesh registration can
+    // never spend the capacity guaranteed to the uniform allocator.
+    uniformBuffer = remember(device.createBuffer({
+      label, size: drawBufferBytes, usage: UNIFORM | (instancing ? STORAGE : 0) | COPY_DST,
+    }), arenaBytes);
+    bindGroup = drawGroup(uniformLayout, instancing ? drawBufferBytes : packetBytes);
+  }
+  function allocateDrawArena() {
+    staged = new Float32Array(drawBufferBytes / 4);
+    allocateDrawBuffer();
+  }
+  function growDrawBuffer(count) {
+    const previous = bindGroup;
+    forget(uniformBuffer);
+    drawBufferBytes = arenaBytes;
+    allocateDrawBuffer();
+    if (instanceUniformLayout) instanceBindGroup = drawGroup(instanceUniformLayout, packetBytes);
+    for (let i = 0; i < count; i++)
+      if (commands[i].instanceBindGroup) commands[i].instanceBindGroup = instancing ? instanceBindGroup : bindGroup;
+    bundleCache?.installDrawGroup(bindGroup, previous);
   }
   function ensureDrawArena() {
     if (uniformBuffer || drawArenaReady) return;
@@ -4551,7 +4577,18 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       finite(clearDepth, "Clear depth");
       if (clearDepth < 0 || clearDepth > 1)
         fail("ANIMATION_RENDER_RANGE", "Clear depth must be in [0,1]");
-      array(viewProjection, 16, "View-projection matrix");
+      // A collapsed setViewOffset can produce infinities and NaNs. Native
+      // node draws carry their own camera uniforms. Keep the public matrix
+      // and check every consumer of the separate fixed projection.
+      arrayStorage(viewProjection, 16, "View-projection matrix");
+      let nonfiniteProjection = false;
+      for (let i = 0; i < 16; i++) {
+        const value = viewProjection[i];
+        if (Number.isFinite(value)) continue;
+        if (typeof value !== "number" || !nodePrograms || depthPlan || surfaceLight || "hizCull" in frame)
+          finite(value, "View-projection matrix");
+        nonfiniteProjection = true;
+      }
       if (!Array.isArray(draws) || draws.length > maxDraws)
         fail("ANIMATION_RENDER_LIMIT", "Draw list exceeds capacity");
       let shadow = frameShadow, environmentInput = frameEnvironment;
@@ -4725,6 +4762,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           dependencies.add(programRecord.gpu);
           continue;
         }
+        if (nonfiniteProjection)
+          fail("ANIMATION_RENDER_VALUE", "View-projection matrix must be finite");
         if (programRecord?.program) {
           keys(input, ["mesh", "first", "count", "programUniforms", "frontFaceCW", "instanceCount", "programDrawRange", "programRangeCaptured", "programRangeGroup", "source"], "program draw", receiverMasks);
           if (programRecord.disposed) fail("ANIMATION_RENDER_MESH", "Mesh is not live in this renderer");
@@ -4808,6 +4847,13 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             fail("ANIMATION_RENDER_VALUE", "Uniform allocator returned an invalid draw slice");
         }
         const offset = uniformOffset / 4;
+        // Only actual fixed uses consume the page. Preserve already staged
+        // packets without reading later draws or replaying their getters.
+        if (uniformOffset + stride > staged.byteLength) {
+          const full = new Float32Array(arenaBytes / 4);
+          full.set(staged);
+          staged = full;
+        }
         if (firstCoreOffset === -1) firstCoreOffset = uniformOffset;
         lastCoreOffset = uniformOffset;
         if (mrtGbuffer) {
@@ -5074,6 +5120,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       let submittedDrawCalls = 0;
       let phaseDone;
       const submitted = scoped(device, () => {
+        if (lastCoreOffset !== -1 && lastCoreOffset + stride > drawBufferBytes) growDrawBuffer(draws.length);
         // Native resources were admitted/snapshotted with every logical draw.
         // Create changed mixed bind groups only inside the submission scope.
         nodePrograms?.prepare();
@@ -5462,6 +5509,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         if (usesLighting && ambient)
           device.queue.writeBuffer(environmentBuffer, 0, environmentWords);
         if (continueScene) phaseDone = continueScene(encoder);
+        else if (glRows) submitCanvasDraw(device.queue, command, descriptor);
         else device.queue.submit([command]);
       });
       frame.timestamp?.validate(submitted.errors);
@@ -5581,7 +5629,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       return drawCallCount;
     },
     get allocatedBytes() {
-      return allocatedBytes + (surfaceLight?.cacheBytes ?? 0);
+      return allocatedBytes - (uniformBuffer ? arenaBytes - drawBufferBytes : 0) + (surfaceLight?.cacheBytes ?? 0);
     },
     get version() {
       return version;

@@ -311,11 +311,13 @@ export function createAnimationRenderBundleCache(device, {
     if (idx >= 0) bucket.splice(idx, 1);
     if (bucket.length === 0) buckets.delete(entry.hash);
   }
+  function clear() { recent = null; lru.clear(); buckets.clear(); cachedDraws = 0; }
   return Object.freeze({
-    // Earlier program-only bundles have their own groups. A fixed group can
-    // be installed once, never replaced underneath a recorded command.
-    installDrawGroup(group) {
-      if (disposed || !group || parameters.bindGroup) throw new Error('Invalid fixed draw group installation');
+    // Initial installation preserves program-only recordings. Growing the
+    // arena replaces a binding captured by bundles, even for identical draws.
+    installDrawGroup(group, previous = undefined) {
+      if (disposed || !group || parameters.bindGroup !== previous) throw new Error('Invalid fixed draw group installation');
+      if (previous) clear();
       parameters.bindGroup = group;
     },
     execute(pass, commands, length, lightGroup, start = 0, operations = null) {
@@ -378,8 +380,8 @@ export function createAnimationRenderBundleCache(device, {
       builds++; executions++; encodedDrawCalls += drawCalls;
       return drawCalls;
     },
-    clear() { recent = null; lru.clear(); buckets.clear(); cachedDraws = 0; },
-    dispose() { disposed = true; recent = null; lru.clear(); buckets.clear(); cachedDraws = 0; },
+    clear,
+    dispose() { disposed = true; clear(); },
     get diagnostics() {
       return Object.freeze({builds, reuses, executions, evictions, encodedDrawCalls,
         cachedBundles: lru.size,

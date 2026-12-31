@@ -5,7 +5,9 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as T from '../../upstream/three.js/build/three.webgpu.js';
 import Bindings from '../../upstream/three.js/src/renderers/common/Bindings.js';
+import SourceTextureUtils from '../../upstream/three.js/src/renderers/webgpu/utils/WebGPUTextureUtils.js';
 import {createThreeStorageTextures} from './three_storage_textures.mjs';
 import {createThreeComputeTextures} from './three_compute_textures.mjs';
 
@@ -112,6 +114,39 @@ const paired = (t, run) => {
   const expected = run(rig(t, true)), actual = run(rig(t));
   assert.deepEqual(actual, expected); return actual;
 };
+
+test('storage samplers keep every generated level available under the r186 filter modes', t => {
+  const gpu = device(), texture = new T.StorageTexture(5, 4);
+  texture.type = T.HalfFloatType;
+  const storage = createThreeStorageTextures(T, {getDevice: () => gpu});
+  t.after(() => storage.dispose());
+  let expected;
+  const source = new SourceTextureUtils({get: () => ({}), device: {createSampler(d) { return expected = {...d}; }}});
+  for (const filter of [T.LinearFilter, T.NearestFilter, T.NearestMipmapNearestFilter,
+    T.NearestMipmapLinearFilter, T.LinearMipmapNearestFilter, T.LinearMipmapLinearFilter]) {
+    texture.minFilter = filter;
+    source.updateSampler({texture, textureNode: {}});
+    const actual = storage.resolve(storage.captureBinding({texture, isSampler: true}));
+    for (const key of ['minFilter', 'magFilter', 'mipmapFilter', 'lodMaxClamp', 'maxAnisotropy'])
+      assert.equal(actual[key], expected[key], key);
+  }
+});
+
+test('computed mip levels use native filtering where available and preserve unfilterable float32', t => {
+  for (const [type, filterable] of [[T.HalfFloatType, true], [T.FloatType, false], [T.FloatType, true]]) {
+    const gpu = device(), texture = new T.StorageTexture(5, 4);
+    texture.type = type;
+    if (type === T.FloatType && filterable) gpu.features.add('float32-filterable');
+    const groups = [];
+    gpu.createBindGroup = d => { groups.push(d.entries); return d; };
+    const storage = createThreeStorageTextures(T, {getDevice: () => gpu});
+    t.after(() => storage.dispose());
+    storage.resolveForCompute(storage.captureBinding({texture, isSampledTexture: true, store: true, access: 'writeOnly'}));
+    storage.resolve(storage.captureBinding({texture, isSampledTexture: true}));
+    assert.deepEqual(groups.map(entries => entries[0].resource.baseMipLevel), [0, 1]);
+    for (const entries of groups) assert.equal(entries[1]?.resource.minFilter, filterable ? 'linear' : undefined);
+  }
+});
 
 test('a grouped writer/sample generates mips before the still-unsubmitted parent dispatches', t => {
   const actual = paired(t, f => {

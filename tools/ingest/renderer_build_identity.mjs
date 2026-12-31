@@ -1,5 +1,6 @@
 // Immutable r186 build bytes, also recorded in evidence/01.1/build_sha256.txt.
 // A path or a matching export name cannot establish a library boundary.
+export const MIKKTSPACE = 'sha256:f415ebd2f7bbe4ac06439be40d2ca4a11bb17123009bb33582176b1b21a14dac';
 const BUILDS = new Map([
   ['three.core.js', '9edde002b066a9a05676a6127f67735b62baf399bdea529f2f7e31657da769e6'],
   ['three.module.js', '9052042d676cb0fdc1ddfefe193053f34b7ac0513a616fdac4535d49987812ea'],

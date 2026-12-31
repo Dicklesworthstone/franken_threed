@@ -95,6 +95,35 @@ test('resident shader inputs retain the first upload of a render across shadow a
   for (const lease of [first, lit, warm, later, updated, indexed, edited]) lease.release();
 });
 
+test('bundle replay checks each current owner once and observes later index and render changes', t => {
+  const owner = histories(t), source = geometry().setIndex([0, 1, 2]), position = source.attributes.position;
+  position.setUsage(T.DynamicDrawUsage);
+  const names = ['position'], first = owner.capture(source, 1, names);
+  const replay = (id, held) => owner.capture(source, id, names, null, held, null, false, first.geometry, true);
+  const warm = replay(2, first);
+  assert.notEqual(warm, first);
+  position.array[0] = 3;
+  const get = t.mock.method(WeakMap.prototype, 'get');
+  const repeated = replay(2, warm);
+  get.mock.restore();
+  assert.equal(repeated, warm);
+  for (const input of [position, source.index])
+    assert.equal(get.mock.calls.filter(call => call.arguments[0] === input).length, 1);
+  assert.equal(repeated.geometry.attributes.position.array[0], 0);
+  source.setIndex([2, 1, 0]);
+  const replaced = replay(2, warm);
+  assert.equal(replaced.geometry.index.array[0], 2);
+  assert.equal(replaced.geometry.attributes.position.array[0], 0);
+  const nested = replay(3, replaced);
+  assert.equal(nested.geometry.attributes.position.array[0], 3);
+  position.array[0] = 5;
+  const resumed = replay(2, nested);
+  assert.equal(resumed.geometry.attributes.position.array[0], 5);
+  assert.equal(first.geometry.attributes.position.array[0], 0);
+  assert.equal(first.geometry.index.array[0], 0);
+  for (const packet of [first, warm, replaced, nested, resumed]) packet.release();
+});
+
 test('a capture reports only the bytes it uploaded, once; resident generations report nothing', t => {
   const owner = histories(t), source = geometry();
   const first = owner.capture(source, 1);
@@ -136,12 +165,14 @@ test('draws share operations only for the same view and retire their own holds',
   assert.notEqual(held.retain, next.retain);
   assert.equal(refreshed.takeUploadedBytes(), 0);
   assert.equal(next.takeUploadedBytes(), 36);
+  assert.equal(next.refreshUploaded(), null);
   source.dispose();
   assert.equal(owner.diagnostics.allocatedBytes, 72);
   held.release();
   assert.throws(first.retain, {code: 'THREE_NODE_BUNDLE_GEOMETRY_RELEASED'});
   assert.equal(owner.diagnostics.allocatedBytes, 36);
   refreshed.release(); next.release();
+  assert.throws(next.refreshUploaded, {code: 'THREE_NODE_BUNDLE_GEOMETRY_RELEASED'});
   assert.equal(owner.diagnostics.allocatedBytes, 0);
 });
 
@@ -495,8 +526,22 @@ test('shared refresh follows uploaded generations while freezing layouts and all
   const alias = new T.BufferGeometry().setAttribute('position', attribute);
   source.setDrawRange(1, 2); const first = owner.capture(source, 1);
   const empty = owner.capture(source, 1, []);
+  assert.equal(first.refreshUploaded(true), null);
   attribute.array.fill(7); attribute.addUpdateRange(0, 1); attribute.needsUpdate = true;
+  assert.equal(first.refreshUploaded(), null, 'a CPU edit alone does not publish an image');
+  // A version getter can reenter after the range was uploaded, before the
+  // alias finishes capturing its own layout. It must see the new image.
+  const version = attribute.version;
+  let during;
+  Object.defineProperty(attribute, 'version', {configurable: true, get() {
+    if (!attribute.updateRanges.length && during === undefined) during = first.refreshUploaded(true);
+    return version;
+  }});
   const uploaded = owner.capture(alias, 2);
+  Object.defineProperty(attribute, 'version', {writable: true, value: version});
+  assert.equal(during.geometry.attributes.position.getX(0), 7);
+  assert.equal(during.geometry.attributes.position.getY(0), 0);
+  during.release();
   source.setDrawRange(0, 1); attribute.itemSize = 1; attribute.count = 9;
   const refreshed = first.refreshUploaded(true), reused = first.refreshUploaded(true);
   assert.equal(refreshed.geometry, reused.geometry, 'unchanged refreshes reuse private geometry identities');
@@ -506,6 +551,7 @@ test('shared refresh follows uploaded generations while freezing layouts and all
   assert.deepEqual([...refreshed.geometry.attributes.position.array], [7, 0, 0, 1, 0, 0, 0, 1, 0]);
   assert.deepEqual(first.geometry.attributes.position.array, new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]));
   attribute.itemSize = 3; attribute.count = 3; attribute.array.fill(9); alias.dispose();
+  assert.equal(refreshed.refreshUploaded(), null);
   const replacement = owner.capture(alias, 3);
   assert.equal(refreshed.refreshUploaded(true), null, 'new allocations do not rewrite already recorded bindings');
   const rebound = refreshed.refreshUploaded();
@@ -830,6 +876,35 @@ test('native storage index capture rejects signed and nonscalar profiles before 
     assert.throws(() => owner.capture(source, 1, null, capture), /fixed scalar unsigned/);
   }
   assert.equal(captures, 0); assert.equal(owner.diagnostics.allocatedBytes, 0);
+});
+
+test('replay keeps the recorded vertex selection until re-recording even as the index changes', t => {
+  const bundles = createThreeNodeBundles(T), source = geometry().setIndex([0, 1, 2]);
+  t.after(() => bundles.dispose());
+  source.setAttribute('other', new T.Float32BufferAttribute([4, 5, 6], 1));
+  let name = 'position', reads = 0;
+  const inputs = [{get name() { reads++; return name; }}];
+  const capture = (id, recorded) => bundles.captureGeometry(source, null, id, inputs, null, null, null, false, recorded, true);
+  const first = capture(1);
+  name = 'other';
+  const warm = capture(2, first.geometry);
+  assert.equal(warm.geometry, first.geometry);
+  source.setIndex(null);
+  const changed = capture(3, first.geometry);
+  assert.equal(changed.geometry.index, null);
+  assert.deepEqual(Object.keys(changed.geometry.attributes), ['position']);
+  assert.equal(reads, 1, 'only recording selects shader inputs');
+  const recorded = capture(4);
+  assert.deepEqual(Object.keys(recorded.geometry.attributes), ['other']);
+  name = 'position';
+  source.setIndex([2, 0, 1]);
+  const indexed = capture(5, recorded.geometry);
+  const repeated = capture(6, recorded.geometry);
+  assert.equal(indexed.geometry.index.array[0], 2);
+  assert.deepEqual(Object.keys(indexed.geometry.attributes), ['other']);
+  assert.equal(repeated.geometry, indexed.geometry);
+  assert.equal(reads, 2);
+  for (const packet of [first, warm, changed, recorded, indexed, repeated]) packet.release();
 });
 
 test('source bundle capture forwards the index upload owner after generated attributes are installed', t => {
