@@ -99,7 +99,18 @@ const meshDraws = events => events.flatMap(event => event.draws).filter(draw => 
 const copies = events => events.filter(event => event.copy);
 const sampled = draw => [...draw.groups.values()].flatMap(({group}) => group.entries ?? [])
   .map(entry => entry.resource?.texture).filter(Boolean);
-const uniformValues = draw => [...draw.contents.values()].flatMap(bytes => [...new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)]);
+// Draws within one submission can share an allocation. Inspect only the
+// selected uniform slices, in the API's dynamic binding order.
+const uniformValues = draw => [...draw.groups.values()].flatMap(({group, offsets}) => {
+  let dynamic = 0;
+  return group.layout.entries.filter(entry => entry.buffer?.type === 'uniform').sort((a, b) => a.binding - b.binding)
+    .flatMap(({binding, buffer}) => {
+      const resource = group.entries.find(entry => entry.binding === binding).resource;
+      const bytes = draw.contents.get(resource.buffer);
+      const offset = (resource.offset ?? 0) + (buffer.hasDynamicOffset ? offsets[dynamic++] : 0);
+      return [...new Float32Array(bytes.buffer, bytes.byteOffset + offset, resource.size / 4)];
+    });
+});
 
 function generatedTransmission(t, f, lazy) {
   const material = new THREE.MeshPhysicalNodeMaterial({transmission: .75, thickness: .0625,
@@ -472,6 +483,61 @@ test('ordinary Physical transmission submits opaque color, one copy and mips, th
   assert.equal(copySubmission[0].length, 5, 'base copy and four mip passes use one command encoder');
   assert.equal(renderer._nodeCaptureBytes, 0); assert.equal(renderer._materialCaptureValues, 0);
   assert.equal(renderer._getSampledTextureInputs().diagnostics.framebuffers.bindings, 0);
+});
+
+for (const side of [THREE.FrontSide, THREE.DoubleSide])
+test(`ordinary glass reuses matching front and back builders after dispersion changes, side=${side}`, async t => {
+  const f = await fixture(t), {renderer, scene, camera} = f;
+  const first = physical(null, {side, dispersion: 0});
+  f.mesh(first);
+  const second = f.mesh(first.clone());
+  const faces = side === THREE.DoubleSide ? 2 : 1;
+  second.visible = false;
+  renderer.render(scene, camera); await renderer.waitForGPU();
+  second.visible = true;
+  for (const dispersion of [0, .5, 0]) {
+    second.material.dispersion = dispersion;
+    const before = new THREE.Material().id, start = f.events.length;
+    renderer.render(scene, camera); await renderer.waitForGPU();
+    assert.equal(new THREE.Material().id - before - 1, dispersion ? faces : 0);
+    assert.equal(copies(f.events.slice(start)).length, faces);
+    assert.equal(second.material.side, side);
+  }
+});
+
+test('ordinary Physical receivers share the transmission builder and keep per-caster tint and attenuation', async t => {
+  const f = await fixture(t), {renderer, scene, camera} = f;
+  Object.assign(renderer.shadowMap, {enabled: true, transmitted: true});
+  const light = new THREE.DirectionalLight();
+  light.castShadow = true; light.position.set(1, 2, 3); light.shadow.mapSize.set(32, 32);
+  scene.add(light, light.target);
+  const first = physical(null), second = first.clone();
+  const receiver = (material, tint, red) => {
+    material.attenuationColor.setRGB(red, .125, .25);
+    material.castShadowNode = N.uniform(new THREE.Vector4(tint, .5, .75, 1)).setName('perCasterShadowTint');
+    const mesh = f.mesh(material);
+    mesh.castShadow = mesh.receiveShadow = true;
+    return mesh;
+  };
+  receiver(first, .15625, .21875);
+  const hidden = receiver(second, .84375, .71875);
+  hidden.visible = false;
+  renderer.render(scene, camera); await renderer.waitForGPU();
+  const before = new THREE.Material().id, start = f.events.length, submitted = f.device.snapshots.length;
+  hidden.visible = true;
+  renderer._nodes.nodeFrame.frameId++;
+  renderer.render(scene, camera); await renderer.waitForGPU();
+  assert.equal(new THREE.Material().id - before, 1, 'the shared source program consumes no further material UUID');
+  const frame = f.events.slice(start), [copy] = copies(frame);
+  assert.equal(copies(frame).length, 1);
+  const draws = f.device.snapshots.slice(submitted).flat();
+  const casters = draws.filter(draw => code(draw).includes('perCasterShadowTint'));
+  const glass = draws.filter(draw => code(draw).includes('Transmission ='));
+  assert.equal(casters.length, 2);
+  assert.equal(glass.length, 2);
+  assert.ok(glass.every(draw => sampled(draw).includes(copy.destination.texture)));
+  for (const [draws, values] of [[casters, [.15625, .84375]], [glass, [.21875, .71875]]])
+    for (const value of values) assert.equal(draws.filter(draw => uniformValues(draw).includes(value)).length, 1);
 });
 
 for (const registered of [false, true])

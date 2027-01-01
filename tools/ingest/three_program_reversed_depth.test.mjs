@@ -41,7 +41,7 @@ test('raw and built-in programs distinguish GL and zero-to-one clip conventions 
   for (const material of [new T.MeshBasicMaterial(), shader(false), shader(true)]) {
     const mesh = new T.Mesh(new T.PlaneGeometry(), material);
     const normal = support.compile(material, mesh);
-    assert.match(normal.program.vertex, /\(f3d_Position.z \+ f3d_Position.w\) \* 0.5/);
+    assert.match(normal.program.vertex, /dot\(f3d_Position\.zw, vec2<f32>\(0\.5\)\)/);
     state.reversedDepthBuffer = true;
     const reversed = support.compile(material, mesh);
     assert.notEqual(normal, reversed);

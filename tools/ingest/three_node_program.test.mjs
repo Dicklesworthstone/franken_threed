@@ -2174,6 +2174,16 @@ test('explicit output structs retain all source fragment locations and bypass gl
   assert.equal(d.vertex, source.vertexShader); assert.equal(d.fragment, source.fragmentShader); assert.equal(d.colorCount, 2);
   assert.doesNotMatch(d.fragment, /mrtAuxiliary/); f.owner.captureDraw(d, f.context);
 });
+for (const slot of ['fragmentNode', 'outputNode'])
+test(`a single canvas attachment consumes location zero without rewriting ${slot}`, t => {
+  const f = rig(t);
+  f.material[slot] = N.outputStruct(N.vec4(.25, .5, .75, 1), N.uvec4(3, 2, 1, 0));
+  const d = f.compile(), source = sourceMRTBuilder(f);
+  assert.equal(d.fragment, source.fragmentShader);
+  assert.match(d.fragment, /@location\(\s*1\s*\).*vec4<u32>/);
+  assert.equal(d.colorCount, 1); assert.deepEqual(d.colorTypes, ['vec4']);
+  f.owner.captureDraw(d, f.context);
+});
 test('renderer MRT context has no effect on the source canvas output', t => {
   const f = mrtRig(t); f.state.target = null;
   const d = f.compile(), source = sourceMRTBuilder(f);
@@ -2185,7 +2195,10 @@ for (const [name, change, code] of [
   ['float atomic storage graph', f => { f.material.colorNode = N.atomicLoad(N.storage(new THREE.StorageBufferAttribute(4, 1), 'float', 4).toAtomic().element(0)); }, 'STORAGE'],
   ['normalized storage attribute graph', f => { const attribute = new THREE.StorageBufferAttribute(4, 3); attribute.normalized = true; f.material.colorNode = N.bufferAttribute(attribute); }, 'ATTRIBUTE'],
   ['material environment texture', f => { f.material.envMap = new THREE.Texture(); }, 'TEXTURE'],
-  ['output struct exceeding canvas attachments', f => { f.material.fragmentNode = N.outputStruct(N.vec4(1), N.vec4(.5)); }, 'MRT'],
+  ['output struct exceeding device locations', f => {
+    f.renderer._device = {limits: {maxColorAttachments: 1}};
+    f.material.fragmentNode = N.outputStruct(N.vec4(1), N.vec4(.5));
+  }, 'MRT'],
   ['lighting slot', f => { f.material.lightsNode = N.vec3(1); }, 'GRAPH'],
   ['transparent double side', f => { f.material.side = THREE.DoubleSide; f.material.transparent = true; }, 'RASTER'],
   ['custom renderer context', f => { f.renderer.contextNode = N.context({unsupportedContextField: true}); }, 'GRAPH'],

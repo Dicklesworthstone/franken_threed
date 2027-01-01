@@ -1359,11 +1359,11 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     captureFramebuffer(texture, options) {
       live(); return (isDetachedDepth({texture}) ? depths() : framebuffers()).captureFramebuffer(texture, options);
     },
-    encodeFramebufferCopy(snapshot, encoder, source, depthSource = null) {
+    encodeFramebufferCopy(snapshot, encoder, source, depthSource = null, layer = 0) {
       live();
       return depthInputs?.owns(snapshot) ? depthInputs.encodeFramebufferCopy(snapshot, encoder,
         typeof depthSource === 'function' ? depthSource() : depthSource)
-        : framebuffers().encodeFramebufferCopy(snapshot, encoder, source);
+        : framebuffers().encodeFramebufferCopy(snapshot, encoder, source, layer);
     },
     retainSceneReads(snapshots) { pendingScenes.add(snapshots); },
     releaseSceneReads(snapshots) {

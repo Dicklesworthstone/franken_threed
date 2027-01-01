@@ -15,7 +15,7 @@ import { rollup } from "rollup";
 
 import { analyzeModuleAst, createDynamicImportClassifier, classifyImportType, moduleUrlAsset, parseModuleSource } from "./ast_analyzer.mjs";
 import { verifiedInspectorExtensionImports } from "./inspector_extension_imports.mjs";
-import { adaptInspectorReadback, adaptLightProbeGridBake, LIGHT_PROBE_GRID } from "./renderer_consumer_contracts.mjs";
+import { adaptInspectorReadback, adaptLightProbeGridBake, LIGHT_PROBE_GRID, pinnedClusteredLighting } from "./renderer_consumer_contracts.mjs";
 import { htmlContextTags, parseHtmlEntries, parseTagAttributes } from "./html_parser.mjs";
 import { normalizeDocumentRoot, resolveDocumentUrl, documentRelativePath, isRootRelativeDocumentUrl } from "./document_urls.mjs";
 import { numericKernelRollupPlugin } from "./numeric_rollup.mjs";
@@ -1432,6 +1432,11 @@ const f3dOcclusion = import.meta.f3dDracoOcclusion;
       if (inspector !== null) return {code: inspector, map: null};
       const gridBake = adaptLightProbeGridBake(code);
       if (gridBake !== null) return {code: gridBake, map: null};
+      if (pinnedClusteredLighting(applicationModules, id, code)) {
+        const programs = new URL("./three_node_program.mjs", import.meta.url).href;
+        return {code: code + `\nimport { registerClusteredLighting } from ${JSON.stringify(programs)};
+registerClusteredLighting(ClusteredLighting, ClusteredLightsNode);\n`, map: null};
+      }
       if (passes.has(id)) return {code: transformThreePostProcessing(code, passes.get(id)), map: null};
       if (computations.has(id)) return {code: transformThreeGpuComputation(code, computations.get(id)), map: null};
       const sites = sourceSites.get(id);
@@ -1550,6 +1555,9 @@ export function loadRustCore() {
         ? 'animationActionDiagnostics: (Action = F3D_THREE.AnimationAction) => animationActionDiagnostics(Action), '
         : read + ', ').join('');
       const probe = probeAdapter && name === "WebGLRenderer";
+      // Use the scene bridge's 128 MiB geometry budget throughout the
+      // packaged WebGPU path, including accepted images for later draws.
+      const geometryArg = name === "WebGPURenderer" ? "maxGeometryBytes: 128 * 1024 * 1024, " : "";
       // At 12³, six faces and one projection per probe plus atlas padding
       // and shadows exceed the regular FIFO. Keep capture byte limits intact.
       const gridArg = name === "WebGPURenderer" && Object.values(applicationModules ?? {})
@@ -1564,7 +1572,7 @@ export function loadRustCore() {
         (probe ? `import { probeWebGLHost } from ${JSON.stringify(THREE_RENDERER_URL)};
 const firstAdapter = await probeWebGLHost();
 ` : "") +
-        `export const ${name} = ${probe ? "firstAdapter === null ? F3D_THREE.WebGLRenderer : " : ""}${factory}(F3D_THREE, { ${probe ? "firstAdapter, " : ""}${counterArgs}exactBackend: F3D_THREE.${name}, scene: { texture: { maxTextureBytes: 1024 * 1024 * 1024 } }${gridArg}${presetArg}${rustArg}${runtimeArg}${shaderArg} });\n` +
+        `export const ${name} = ${probe ? "firstAdapter === null ? F3D_THREE.WebGLRenderer : " : ""}${factory}(F3D_THREE, { ${probe ? "firstAdapter, " : ""}${counterArgs}exactBackend: F3D_THREE.${name}, scene: { ${geometryArg}texture: { maxTextureBytes: 1024 * 1024 * 1024 } }${gridArg}${presetArg}${rustArg}${runtimeArg}${shaderArg} });\n` +
         // PMREM needs renderer internals; new-backend renderers get the
         // environment-capture substitute, any other renderer the upstream class.
         `export const PMREMGenerator = createPMREMGeneratorClass(F3D_THREE, { exactBackend: F3D_THREE.PMREMGenerator });\n`

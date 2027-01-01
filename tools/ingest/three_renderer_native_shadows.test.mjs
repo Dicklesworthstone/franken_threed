@@ -7,8 +7,8 @@ import * as T from '../../upstream/three.js/build/three.webgpu.js';
 import {createWebGPURendererClass, createWebGLRendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {captureComputeStorage} from './gpu_compute_attributes.mjs';
-import {SunLight, SunLightNode} from './fixtures/three_sun_light.mjs';
-import {CSMShadowNode} from './fixtures/three_csm_shadow.mjs';
+import {SunLight, SunLightNode, SkyscraperGenerator, createSkyscraperMaterial} from './fixtures/three_sun_light.mjs';
+import {CSMShadowNode, TileShadowNode} from './fixtures/three_csm_shadow.mjs';
 
 const Renderer = createWebGPURendererClass(T), N = T.TSL;
 const drain = async renderer => { while (renderer._drain) await renderer._drain; };
@@ -35,7 +35,7 @@ function uniformValues(draw) {
   });
 }
 
-function fixture(t) {
+function fixture(t, RendererClass = Renderer) {
   const device = geometryDevice();
   Object.assign(device.limits, {maxTextureDimension2D: 8192, maxTextureArrayLayers: 256, maxBindingsPerBindGroup: 1000});
   device.textures = []; device.textureWrites = [];
@@ -66,7 +66,7 @@ function fixture(t) {
     configure(value) { configuration = value; }, unconfigure() {},
     getCurrentTexture() { acquired++; return device.createTexture({size: [64, 64], format: configuration.format, usage: 16}); }
   })};
-  const renderer = new Renderer({canvas, device}); t.after(() => renderer.dispose());
+  const renderer = new RendererClass({canvas, device}); t.after(() => renderer.dispose());
   renderer.shadowMap.enabled = true; renderer.shadowMap.type = T.PCFShadowMap;
   const scene = new T.Scene(), camera = new T.PerspectiveCamera(50, 1, .1, 30);
   camera.position.set(0, 2, 6); camera.lookAt(0, 0, 0);
@@ -517,6 +517,34 @@ test('replacement shadow graphs still reject generated graphics writes before up
   assert.equal(f.light.shadow.map, null); assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+test('pinned TileShadowNode renders one directional shadow array before its native receiver', async t => {
+  const f = fixture(t), tiles = new TileShadowNode(f.light, {tilesX: 2, tilesY: 2});
+  f.renderer.shadowMap.type = T.BasicShadowMap;
+  f.light.shadow.shadowNode = tiles;
+  t.after(() => tiles.dispose());
+  const events = [];
+  f.caster.onBeforeShadow = (_renderer, _object, camera, shadowCamera) => events.push([camera, shadowCamera]);
+  await f.renderer.init();
+  f.renderer._advanceAnimationFrame();
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  assert.equal(events.length, 1);
+  assert.equal(events[0][0], tiles.cameraArray);
+  assert.equal(events[0][1], tiles.lights.at(-1).shadow.camera);
+  const layers = targetPasses(f.device).filter(pass => pass.draws.length)
+    .map(pass => pass.desc.depthStencilAttachment.view);
+  assert.deepEqual(layers.map(view => view.baseArrayLayer), [0, 1, 2, 3]);
+  assert.equal(new Set(layers.map(view => view.texture)).size, 1);
+  const [receiver] = receiverDraws(f.device);
+  assert.match(shader(receiver), /texture_depth_2d_array/);
+  assert.ok(textureResources(receiver).some(view => view.texture === layers[0].texture));
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+  tiles._shadowNodes[1].depthLayer = 0;
+  f.renderer._advanceAnimationFrame();
+  assert.throws(() => f.renderer.render(f.scene, f.camera), /THREE_NODE_PROGRAM_SHADOW/);
+  assert.equal(events.length, 1, 'a changed layer cannot dispatch the captured selector');
+});
+
 test('pinned CSM renders source virtual cascade casters before their native receiver', async t => {
   const f = fixture(t), csm = new CSMShadowNode(f.light, {cascades: 3, maxFar: 20, lightMargin: 2});
   f.light.shadow.shadowNode = csm;
@@ -551,6 +579,37 @@ test('ordinary source materials select native CSM without an unrelated authored 
   assert.ok(receiver); assert.equal(f.renderer.info.f3d.route, 'general-webgpu');
   assert.equal(new Set(textureResources(receiver).filter(view => view.texture.format?.startsWith('depth'))
     .map(view => view.texture)).size, 2);
+});
+
+test('ordinary CSM receivers keep their virtual casters across a camera switch and castShadow off/on', async t => {
+  const f = fixture(t), csm = new CSMShadowNode(f.light, {cascades: 2, maxFar: 20, lightMargin: 2});
+  f.light.shadow.shadowNode = csm; t.after(() => csm.dispose());
+  f.receiver.material = new T.MeshPhongMaterial();
+  f.caster.material = new T.MeshPhongMaterial();
+  f.caster.receiveShadow = true;
+  f.noncaster.material = f.caster.material;
+  f.noncaster.receiveShadow = true;
+  const ortho = new T.OrthographicCamera(-4, 4, 4, -4, .1, 20);
+  ortho.position.copy(f.camera.position);
+  const draw = async (camera, enabled) => {
+    f.light.castShadow = enabled;
+    f.renderer._nodes.nodeFrame.frameId++;
+    const passes = targetPasses(f.device).length;
+    await f.renderer.renderAsync(f.scene, camera);
+    assert.equal(targetPasses(f.device).length - passes, enabled ? 2 : 0);
+  };
+  await draw(f.camera, true);
+  // This receiver keeps the original builder alive while the others
+  // compile without shadows, clearing the analytic light's shadowNode.
+  f.noncaster.visible = false;
+  csm.camera = ortho; csm.updateFrustums();
+  await draw(ortho, true);
+  await draw(ortho, false);
+  await draw(ortho, true);
+  f.noncaster.visible = true;
+  await draw(f.camera, true);
+  csm._shadowNodes[0].light = new T.Object3D();
+  await assert.rejects(draw(ortho, true), {code: 'THREE_NODE_PROGRAM_SHADOW'});
 });
 
 for (const [mode, type, fade] of [['uniform', T.BasicShadowMap, false], ['logarithmic', T.PCFShadowMap, true],
@@ -1093,8 +1152,14 @@ test('native shadow refresh preserves source callback identity, alpha cutoff and
   assert.doesNotMatch(shader(targetPasses(f.device).flatMap(pass => pass.draws).at(-1)), /discard/);
 });
 
-test('throwing source shadow callbacks restore the parent renderer, scene and camera state', async t => {
+for (const tiled of [false, true])
+test(`throwing source shadow callbacks restore the parent renderer, scene and camera state (tiled=${tiled})`, async t => {
   const f = fixture(t), background = new T.Color(.1, .2, .3), target = new T.RenderTarget(48, 24);
+  if (tiled) {
+    const tiles = new TileShadowNode(f.light);
+    f.light.shadow.shadowNode = tiles;
+    t.after(() => tiles.dispose());
+  }
   f.scene.name = 'Original parent scene'; f.scene.background = background;
   f.receiver.renderOrder = -1; f.camera.layers.enable(2);
   f.renderer.setRenderTarget(target); f.renderer.setClearColor(0x285a8e, .375);
@@ -1106,10 +1171,10 @@ test('throwing source shadow callbacks restore the parent renderer, scene and ca
     autoClear: f.renderer.autoClear, toneMapping: f.renderer.toneMapping,
     exposure: f.renderer.toneMappingExposure, scissorTest: f.renderer.getScissorTest()};
   const failure = new Error('source before-shadow failed'); let before = 0, after = 0;
-  f.caster.onBeforeShadow = () => {
+  f.caster.onBeforeShadow = (_renderer, _object, _camera, shadowCamera) => {
     before++; assert.notEqual(f.renderer.getRenderTarget(), target);
     assert.equal(f.scene.overrideMaterial.isShadowPassMaterial, true);
-    assert.equal(f.light.shadow.camera.layers.mask, f.camera.layers.mask); throw failure;
+    assert.equal(shadowCamera.layers.mask, f.camera.layers.mask); throw failure;
   };
   f.caster.onAfterShadow = () => { after++; };
   await f.renderer.init();
@@ -1120,6 +1185,7 @@ test('throwing source shadow callbacks restore the parent renderer, scene and ca
   assert.equal(f.renderer.getRenderObjectFunction(), original.renderObject);
   assert.equal(f.scene.overrideMaterial, original.override); assert.equal(f.scene.name, original.name);
   assert.equal(f.scene.background, background); assert.equal(f.light.shadow.camera.layers.mask, original.layers);
+  if (tiled) for (const view of f.light.shadow.shadowNode.cameraArray.cameras) assert.equal(view.layers.mask, original.layers);
   assert.deepEqual(f.renderer.getClearColor(new T.Color()), original.clearColor);
   assert.equal(f.renderer.getClearAlpha(), original.clearAlpha); assert.equal(f.renderer.autoClear, original.autoClear);
   assert.equal(f.renderer.toneMapping, original.toneMapping); assert.equal(f.renderer.toneMappingExposure, original.exposure);
@@ -1155,6 +1221,40 @@ test('source shadow callbacks cannot overwrite a target already sampled by the p
   assert.equal(f.device.textureWrites.filter(write => write.destination.texture === uploaded).length, writes);
   assert.equal(targetPasses(f.device).flatMap(pass => pass.draws).length, 1);
   assert.equal(f.renderer.info.f3d.presentedRenders, 1); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('a generated skyscraper keeps its procedural facade, environment and SunLight shadow graph', async t => {
+  const {scene, renderer, camera, device} = fixture(t);
+  scene.clear();
+  camera.position.set(120, 95, 155); camera.lookAt(0, 58, 0);
+  camera.far = 20000; camera.updateProjectionMatrix();
+  const sun = new SunLight(0xffffff, 2); sun.position.set(-4, 10, 8); sun.castShadow = true;
+  sun.shadow.mapSize.set(64, 64); sun.shadow.camera.far = 1000;
+  renderer.library.addLight(SunLightNode, SunLight);
+  renderer.toneMapping = T.ACESFilmicToneMapping;
+  const environment = new T.DataTexture(new Uint16Array(336 * 64 * 4), 336, 64, T.RGBAFormat, T.HalfFloatType);
+  environment.mapping = T.CubeUVReflectionMapping;
+  environment.colorSpace = T.LinearSRGBColorSpace;
+  environment.minFilter = environment.magFilter = T.LinearFilter;
+  environment.needsUpdate = true;
+  scene.environment = environment;
+  const material = createSkyscraperMaterial(N.uniform(new T.Color(0xc6c0b2)));
+  const tower = new SkyscraperGenerator({seed: 7, totalHeight: 100, footprint: {width: 34, depth: 28}}, material).build();
+  tower.castShadow = tower.receiveShadow = true;
+  scene.add(sun, tower);
+  await renderer.init();
+  renderer.render(scene, camera); await drain(renderer);
+  const draw = nativeDraws(device).find(draw => shader(draw).includes('textureSampleCompare'));
+  assert.ok(draw);
+  assert.ok(textureResources(draw).some(resource => resource.texture.width === 336));
+  assert.equal(renderer.info.f3d.presentedRenders, 1);
+
+  const bounded = fixture(t, createWebGPURendererClass(T, {nodePrograms: {maxNodes: 8192}}));
+  bounded.renderer.library.addLight(SunLightNode, SunLight);
+  bounded.renderer.toneMapping = renderer.toneMapping;
+  await bounded.renderer.init();
+  assert.throws(() => bounded.renderer.render(scene, camera), {code: 'THREE_NODE_PROGRAM_LIMIT'});
+  assert.equal(bounded.renderer._nodeCaptureBytes, 0);
 });
 
 test('real SunLight cascades share one atlas and ordinary ShadowMaterial receives both source shadows', async t => {
@@ -1493,6 +1593,32 @@ test('native SunLight under VSM retains the source PCF cascade fallback without 
   assert.equal(f.device.passes.some(pass => pass.desc.colorAttachments?.some(attachment =>
     attachment.view?.texture.format === 'rg16float')), false, 'the DFG lookup is sampled but no moment target is rendered');
   assert.equal(f.renderer.shadowMap.type, T.VSMShadowMap); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('ordinary material arrays cast each visible geometry group into the native shadow map', async t => {
+  const f = fixture(t);
+  f.receiver.material = new T.MeshStandardMaterial();
+  f.noncaster.material = new T.MeshBasicMaterial();
+  const materials = [0xe4002b, 0xff7f11].map(color => new T.MeshStandardMaterial({color, side: T.DoubleSide}));
+  f.caster.material = materials;
+  const box = f.caster.geometry = new T.BoxGeometry();
+  for (const group of box.groups) group.materialIndex %= 2;
+  materials.length = 3;
+  box.addGroup(0, 6, 2); // The projected slot is empty and must not cast.
+  f.scene.add(new T.HemisphereLight());
+  await f.renderer.init();
+  f.renderer.render(f.scene, f.camera);
+  materials[1].visible = false;
+  f.renderer._nodes.nodeFrame.frameId++;
+  f.renderer.render(f.scene, f.camera);
+  await drain(f.renderer);
+  assert.ok(f.light.shadow.map);
+  const passes = targetPasses(f.device).filter(pass => pass.draws.length);
+  assert.deepEqual(passes.map(pass => pass.draws.map(draw => draw.args[2]).sort((a, b) => a - b)),
+    [[0, 6, 12, 18, 24, 30], [0, 12, 24]]);
+  const maps = new Set(passes.map(pass => pass.desc.depthStencilAttachment.view.texture));
+  assert.equal(nativeDraws(f.device).filter(draw => textureResources(draw).some(r => maps.has(r.texture))).length, 2);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
 test('ordinary VSM materials select one native shadow owner and preserve explicit shadowSide', async t => {

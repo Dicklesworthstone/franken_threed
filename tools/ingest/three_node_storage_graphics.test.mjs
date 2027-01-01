@@ -383,6 +383,30 @@ for (const array of [false, true]) test(`${array ? 'array' : '2D'} automatic mip
   assert.equal(f.device.events.length, before, 'the draw does not regenerate an already-current mip chain');
   assert.equal(f.device.textures.length, 1);
 });
+for (const [type, features, linear] of [[THREE.UnsignedByteType, [], true], [THREE.HalfFloatType, [], true],
+  [THREE.FloatType, [], false], [THREE.FloatType, ['float32-filterable'], true]])
+  test(`storage array mip updates use ${linear ? 'linear samples' : 'texture loads'} for ${type}`, t => {
+    const {storage, device} = rig(t, {features});
+    const texture = Object.assign(new StorageArrayTexture(), {type, generateMipmaps: true, mipmapsAutoUpdate: true});
+    const pipeline = t.mock.method(device, 'createComputePipeline'), groups = t.mock.method(device, 'createBindGroup');
+    const write = storage.captureBinding({texture, isSampledTexture: true, store: true, access: 'writeOnly'});
+    const sample = storage.captureBinding({texture, isSampledTexture: true});
+    for (let i = 0; i < 2; i++) {
+      storage.resolveForCompute(write);
+      assert.equal(device.events.length, i);
+      storage.resolve(sample); storage.resolve(sample);
+      assert.deepEqual(device.events[i].commands, ['array-mip', 'array-mip']);
+    }
+    assert.equal(pipeline.mock.callCount(), 1);
+    const {compute} = pipeline.mock.calls[0].arguments[0];
+    assert.match(compute.module.code, linear ? /textureSampleLevel\(/ : /textureLoad\(/);
+    assert.deepEqual(device.samplers, linear ? [{minFilter: 'linear', magFilter: 'linear'}] : []);
+    for (const [i, call] of groups.mock.calls.entries()) {
+      const {entries} = call.arguments[0];
+      assert.deepEqual(entries.slice(0, 2).map(e => e.resource.options.baseMipLevel), [i % 2, i % 2 + 1]);
+      assert.equal(entries[2]?.resource, device.samplers[0]);
+    }
+  });
 test('a dispatch cannot combine the graphics sampled view with a writer to that same image', t => {
   const f = rig(t), snapshots = f.capture(f.compile());
   const write = f.storage.captureBinding({texture: f.texture, isSampledTexture: true, store: true, access: 'writeOnly'});

@@ -1032,11 +1032,16 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
           const role = consumerContract?.bindings.get(spec.local.name);
           if (role === "pure-loader") cell.pureLoader = true;
           if (role === "fly" && spec.imported.name === "FlyControls") cell.flyControls = true;
+          if ((role === "TransformControls" || role === "ProgressiveLightMap") && spec.imported.name === role)
+            cell.sceneAddon = role;
           if (role === "LightProbeGenerator" && spec.imported.name === role) cell.probeGenerator = true;
           if ((role === "LightProbeGrid" || role === "LightProbeGridHelper") && spec.imported.name === role)
             cell.probeClass = role;
           if (role === "tsl-" + spec.imported.name) cell.tsl = spec.imported.name;
           if ((role === "SunLight" || role === "SunLightNode") && spec.imported.name === role) cell.sunImport = role;
+          if (role === "DynamicLighting" && spec.imported.name === role) cell.dynamicLighting = true;
+          if (role === "ClusteredLighting" && spec.imported.name === role) cell.clusteredLighting = true;
+          if (role === "GaussianSplat" && spec.imported.name === role) cell.splatClass = true;
           cell.consumerSource = consumerKind(role);
           cell.kind |= trackedKind(spec.imported.name ?? spec.imported.value) | (role === "gui" || role === "css-renderer" ? 0n : cell.consumerSource);
         } else if (spec.type === "ImportDefaultSpecifier") {
@@ -2113,7 +2118,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
     listenerReferences.set(callback, closed);
     return closed;
   };
-  const closedControlsListener = call => {
+  const closedControlsListener = (call, transform = false) => {
     if (!controlsListenerCall(call)) return false;
     const argument = call.arguments[1], named = argument.type === "Identifier";
     const callback = named ? listenerTarget(argument) : localHelper({type: "CallExpression", callee: argument, arguments: []});
@@ -2121,10 +2126,11 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
         callback.params.length > 1 || callback.params.some(parameter => parameter.type !== "Identifier") ||
         callback.async || callback.generator) return false;
     const requiredControls = callback.params.length ? DRAG_CTOR : CONTROLS;
-    if (!closedConsumerValue(call.callee.object, requiredControls)) return false;
+    if (transform ? named || call.arguments[0].value !== "dragging-changed" :
+        !closedConsumerValue(call.callee.object, requiredControls)) return false;
     if (named && !closedListenerReferences(callback)) return false;
     const event = callback.params[0] && binding(callback.params[0]);
-    const fields = new Set(["object", "type"]);
+    const fields = new Set(transform ? ["value"] : ["object", "type"]);
     let closed = true;
     walk.full(callback.body, node => {
       if (node.type === "ThisExpression" || node.type === "Super" ||
@@ -2254,17 +2260,38 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
   ]);
   if (inspectorCanvas && consumerContract.inspectorCompute)
     for (const name of ["compileAsync", "compileComputeAsync", "compute"]) inspectorCanvas.add(name);
+  function inspectorComputeStart(node) {
+    // A startup dispatch can join renderer initialization. Keep observed
+    // promises out of this proof because their settlement order is visible.
+    if (!consumerContract.inspectorCompute || node.computed || node.optional || node.property.name !== "computeAsync" ||
+        !closedConsumerValue(node.object, WEBGPU)) return false;
+    const call = parents.get(node);
+    return call?.type === "CallExpression" && !call.optional && call.callee === node &&
+      call.arguments.length === 1 && call.arguments[0].type !== "SpreadElement" && parents.get(call)?.type === "ExpressionStatement";
+  }
   function inspectorShadowToggle(write) {
+    const stmt = parents.get(write), handler = parents.get(parents.get(stmt));
+    // A local setter may apply the initial checkbox and its later changes.
+    // Each caller has to supply a checked value, with no parameter mutation.
+    if (write.right.type === "Identifier" && stmt?.type === "ExpressionStatement" && closedHelpers.has(handler) &&
+        handler.params.length === 1 && handler.params[0].type === "Identifier" &&
+        binding(handler.params[0]) === binding(write.right)) {
+      const param = binding(write.right);
+      return !nodes.some(n => n.type === "Identifier" && binding(n) === param && recordWrite(n)) &&
+        helperCalls.get(handler).every(call => call.arguments.length === 1 && inspectorShadowInput(call.arguments[0], call));
+    }
+    return inspectorShadowInput(write.right, write);
+  }
+  function inspectorShadowInput(read, expression) {
     // A scene can read the checkbox each frame or use the value passed to
     // onChange before another statement has a chance to replace it.
-    const read = write.right;
     if (read.type === "MemberExpression" && !read.computed && !read.optional && read.object.type === "Identifier")
       return inspectorBooleanSetting(read.object, read.property.name, true);
-    const stmt = parents.get(write), block = parents.get(stmt), handler = parents.get(block);
-    if (write.right.type !== "Identifier" || stmt?.type !== "ExpressionStatement" || block?.body?.[0] !== stmt ||
+    const stmt = parents.get(expression), block = parents.get(stmt), handler = parents.get(block);
+    if (read.type !== "Identifier" || stmt?.type !== "ExpressionStatement" || block?.body?.[0] !== stmt ||
         !functions.has(handler?.type) || handler.params.length !== 1 || !isClosedGuiCallback(handler) ||
-        binding(handler.params[0]) !== binding(write.right)) return false;
-    const change = parents.get(handler), editor = change?.callee?.object;
+        binding(handler.params[0]) !== binding(read)) return false;
+    const change = parents.get(handler), editor = checkboxEditor(change?.callee?.object);
     if (change?.type !== "CallExpression" || parents.get(change)?.type !== "ExpressionStatement" ||
         change.arguments.length !== 1 || change.arguments[0] !== handler ||
         change.callee.computed || change.callee.property?.name !== "onChange" ||
@@ -2273,6 +2300,11 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
     const [settings, name] = editor.arguments;
     if (settings.type !== "Identifier" || name.type !== "Literal" || typeof name.value !== "string") return false;
     return inspectorBooleanSetting(settings, name.value, false);
+  }
+  function checkboxEditor(call) {
+    return call?.type === "CallExpression" && !call.optional && !call.callee.optional && !call.callee.computed &&
+      call.callee.property?.name === "name" && call.arguments.length === 1 &&
+      call.arguments[0].type === "Literal" && typeof call.arguments[0].value === "string" ? call.callee.object : call;
   }
   function inspectorBooleanSetting(settings, key, direct) {
     const cell = binding(settings), sources = origins.get(cell);
@@ -2292,7 +2324,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
           ref.specifiers.some(spec => binding(spec.local) === cell)) return false;
       if (ref.type !== "Identifier" || ref === declaration.id || ref === settings || binding(ref) !== cell) continue;
       const call = parents.get(ref);
-      if (direct && call?.type === "MemberExpression" && call.object === ref && !call.computed && !recordWrite(call)) {
+      if (call?.type === "MemberExpression" && call.object === ref && !call.computed && !recordWrite(call)) {
         const use = parents.get(call);
         if (use?.callee === call || use?.tag === call) return false;
         continue;
@@ -2302,8 +2334,19 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
           call.arguments[1]?.type !== "Literal" || typeof call.arguments[1].value !== "string" ||
           !closedConsumerValue(call.callee.object, INSPECTOR_GROUP)) return false;
       if (call.arguments[1].value === key) {
-        if (checkbox || call.callee.property.name !== "add" || call.arguments.length !== 2 ||
-            parents.get(call)?.type !== "ExpressionStatement") return false;
+        if (checkbox || call.callee.property.name !== "add" || call.arguments.length !== 2) return false;
+        // A checkbox may notify a local listener (e.g. to toggle castShadow).
+        // Do not admit editor escapes or chains that can replace its value.
+        const named = parents.get(parents.get(call));
+        const editor = checkboxEditor(named) === call ? named : call;
+        const member = parents.get(editor);
+        if (member?.type !== "ExpressionStatement") {
+          const change = parents.get(member);
+          if (member?.type !== "MemberExpression" || member.object !== editor || member.computed || member.optional ||
+              member.property.name !== "onChange" || change?.type !== "CallExpression" || change.callee !== member ||
+              change.optional || change.arguments.length !== 1 || !isClosedGuiCallback(change.arguments[0]) ||
+              parents.get(change)?.type !== "ExpressionStatement") return false;
+        }
         checkbox = true;
       }
     }
@@ -2555,9 +2598,54 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
     if (name === "setScissorTest") return value.type === "Literal" && typeof value.value === "boolean";
     return value.type === "Literal" && Number.isFinite(value.value) || alpha(init) || guarded(init);
   }
+  // The clustered overlay also reads two numeric limits and the light count
+  // of a resized scene grid. Neither the manager nor its node can escape.
+  function closedClusteredLighting(write) {
+    const id = node => node?.type === "Identifier" ? binding(node) : null;
+    const origin = cell => cell?.consumerVariable && origins.get(cell)?.length === 1 ? origins.get(cell)[0] : null;
+    const manager = id(write.right), init = origin(manager), ctor = id(init?.callee);
+    if (init?.type !== "NewExpression" || init.arguments.length || !ctor?.clusteredLighting) return false;
+    const method = (ref, name, count) => {
+      const field = parents.get(ref), call = parents.get(field);
+      if (field?.type !== "MemberExpression" || field.object !== ref || field.computed || field.optional ||
+          field.property.name !== name || writtenMembers.has(name) || call?.type !== "CallExpression" ||
+          call.callee !== field || call.optional || call.arguments.length !== count ||
+          call.arguments.some(arg => arg.type === "SpreadElement")) return null;
+      return call;
+    };
+    return nodes.every(ref => {
+      const cell = id(ref), use = parents.get(ref);
+      if (cell === ctor) return use?.type === "ImportSpecifier" || ref === init.callee;
+      if (cell !== manager || ref === write.left.property || ref === write.right || localInitialization(ref, use, init)) return true;
+      if (use?.type !== "MemberExpression" || use.object !== ref || use.computed || use.optional) return false;
+      if (["zSlices", "maxLightsPerCluster"].includes(use.property.name)) return !recordWrite(use);
+      const get = method(ref, "getNode", 1);
+      if (!get) return false;
+      const scene = origin(id(get.arguments[0])), size = method(get, "setSize", 2);
+      if (scene?.type !== "NewExpression" || scene.arguments.length || scene.callee.type !== "MemberExpression" ||
+          scene.callee.computed || scene.callee.property.name !== "Scene" ||
+          !closedConsumerValue(scene.callee.object, BASE_NAMESPACE) || !size) return false;
+      const decl = parents.get(size), grid = id(decl?.id);
+      return decl?.type === "VariableDeclarator" && parents.get(decl)?.kind === "const" && origin(grid) === size &&
+        nodes.every(node => id(node) !== grid || localInitialization(node, parents.get(node), size) ||
+          method(node, "getClusterLightCount", 1) !== null);
+    });
+  }
+  // Only the exact imported constructor may install the manager.
+  function installsLighting(write) {
+    if (write?.type !== "AssignmentExpression" || write.operator !== "=" ||
+        parents.get(write)?.type !== "ExpressionStatement") return false;
+    const {left, right} = write;
+    return left.type === "MemberExpression" && !left.computed && !left.optional && left.property.name === "lighting" &&
+      closedConsumerValue(left.object, WEBGPU) && (right.type === "NewExpression" && !right.arguments.length &&
+        right.callee.type === "Identifier" && binding(right.callee).dynamicLighting === true ||
+        right.type === "Identifier" && closedClusteredLighting(write));
+  }
   // Only the direct, source-verified registration consumes the library.
   // Detaching it, replacing a method or exposing the shadow map stays opaque.
   function inspectorLightUse(node) {
+    if (consumerContract.inspectorCompute && !node.computed && node.property.name === "lighting")
+      return installsLighting(parents.get(node));
     if (!consumerContract.inspectorCompute || node.computed ||
         (node.property.name !== "library" && node.property.name !== "shadowMap")) return false;
     const field = parents.get(node), use = parents.get(field);
@@ -2837,6 +2925,85 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
         use.property.name === "texture" && result?.type === "VariableDeclarator" && result.init === use;
     });
   }
+  // The pinned GaussianSplat dispatches a CountingSort without keeping the
+  // renderer. Follow aliases into local camera-fitting helpers and the scene
+  // so that replacing the sort through a second name still refuses the route.
+  function isSplatSort(call, renderer, index) {
+    const method = call.callee;
+    const member = (node, key) => node?.type === "MemberExpression" && !node.computed &&
+      !node.optional && node.property.name === key;
+    const standalone = node => parents.get(node)?.type === "ExpressionStatement";
+    if (index !== 0 || !consumerContract?.inspectorCompute || !member(method, "updateSort") ||
+        call.type !== "CallExpression" || call.optional || call.arguments.length !== 2 || !standalone(call) ||
+        call.arguments[1].type !== "Identifier" || !closedConsumerValue(renderer, WEBGPU) || moduleHasRecordReflection ||
+        ["updateSort", "_sort", "compute", "add", "remove", "intersectObject"].some(key => writtenMembers.has(key))) return false;
+    const id = node => node?.type === "Identifier" ? binding(node) : null;
+    const cleared = node => node?.name === "undefined" && !id(node)?.local;
+    const instance = id(method.object);
+    const defs = origins.get(instance)?.filter(node => !cleared(node));
+    if (!instance?.consumerVariable || defs?.length !== 1 || defs[0]?.type !== "NewExpression" ||
+        !id(defs[0].callee)?.splatClass) return false;
+    const init = defs[0], aliases = new Set([instance]), scenes = new Set(), hits = new Set();
+    function localObject(ref, name) {
+      const cell = id(ref), sources = origins.get(cell), expr = sources?.[0];
+      return cell?.consumerVariable && sources?.length === 1 && expr?.type === "NewExpression" &&
+        member(expr.callee, name) && closedConsumerValue(expr.callee.object, BASE_NAMESPACE);
+    }
+    if (!localObject(call.arguments[1], "PerspectiveCamera") && !localObject(call.arguments[1], "OrthographicCamera")) return false;
+    for (const alias of aliases) {
+      if (!alias?.consumerVariable || aliases.size > 16) return false;
+      for (const ref of nodes) {
+        if (id(ref) !== alias) continue;
+        const use = parents.get(ref), outer = parents.get(use);
+        if (localInitialization(ref, use, use.right) && (!use.right || use.right === init ||
+            cleared(use.right) || aliases.has(id(use.right))) ||
+            functions.has(use.type) && use.params.includes(ref) && closedHelpers.has(use) ||
+            use.type === "BinaryExpression" && ["===", "!=="].includes(use.operator) && cleared(use.right)) continue;
+        if (use.type === "AssignmentExpression" && use.right === ref && use.operator === "=" && standalone(use)) {
+          aliases.add(id(use.left));
+          continue;
+        }
+        if (use.type === "CallExpression" && use.arguments[0] === ref) {
+          const fn = localHelper(use);
+          if (closedHelpers.has(fn) && fn.params[0]?.type === "Identifier") aliases.add(id(fn.params[0]));
+          else if ((member(use.callee, "add") || member(use.callee, "remove")) && standalone(use) &&
+              use.arguments.length === 1 && localObject(use.callee.object, "Scene")) scenes.add(id(use.callee.object));
+          else {
+            // A hit retains the picked object. Only expose the point from the
+            // nearest hit, never an output array or the object itself.
+            const decl = parents.get(outer);
+            if (!member(use.callee, "intersectObject") || !localObject(use.callee.object, "Raycaster") ||
+                use.arguments.length !== 2 || use.arguments[1].type !== "Literal" || use.arguments[1].value !== true ||
+                outer.type !== "MemberExpression" || !outer.computed || outer.property.value !== 0 ||
+                decl?.type !== "VariableDeclarator" || decl.id.type !== "Identifier" ||
+                parents.get(decl)?.kind !== "const") return false;
+            hits.add(id(decl.id));
+          }
+          continue;
+        }
+        if (use.object !== ref || use.computed || use.optional) return false;
+        if (use === method || member(use, "matrixWorld") && member(outer.callee, "applyMatrix4") ||
+            member(use, "splatGeometry") && member(outer, "boundingSphere") ||
+            member(use, "updateWorldMatrix") && outer.callee === use && standalone(outer)) continue;
+        const invocation = parents.get(outer);
+        if (invocation?.callee !== outer || !standalone(invocation) ||
+            !(member(use, "rotation") && member(outer, "copy") ||
+              (member(use, "geometry") || member(use, "material")) && member(outer, "dispose"))) return false;
+      }
+    }
+    return nodes.every(ref => {
+      const cell = id(ref), use = parents.get(ref);
+      if (cell?.splatClass) return ref === init.callee || use?.type === "ImportSpecifier";
+      if (hits.has(cell)) return use.type === "VariableDeclarator" && use.id === ref ||
+        use.type === "IfStatement" && use.test === ref || use.object === ref && member(use, "point");
+      if (!scenes.has(cell) || localInitialization(ref, use, origins.get(cell)[0])) return true;
+      const outer = parents.get(use);
+      return use.object === ref && (member(use, "background") && outer.left === use ||
+        (member(use, "add") || member(use, "remove")) && outer.callee === use && standalone(outer)) ||
+        use.arguments?.[0] === ref && member(use.callee, "render") && standalone(use) &&
+          closedConsumerValue(use.callee.object, WEBGPU);
+    });
+  }
   // A retained grid holds the renderer only during bake(). Its scene and
   // optional debug helper also hold the grid, so check those owners together.
   function isGridBake(call, renderer, index) {
@@ -2846,46 +3013,183 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
     const discarded = expr => parents.get(expr)?.type === "ExpressionStatement";
     if (index !== 0 || !consumerContract?.inspectorCompute || !member(method, "bake") ||
         method.object.type !== "Identifier" || call.type !== "CallExpression" || call.optional ||
-        awaited?.type !== "AwaitExpression" || !discarded(awaited) || sceneArg?.type !== "Identifier" ||
-        call.arguments.length !== 3 || options.type !== "ObjectExpression" || moduleHasRecordReflection ||
+        sceneArg?.type !== "Identifier" || call.arguments.length !== 3 ||
+        options.type !== "ObjectExpression" || moduleHasRecordReflection ||
         !closedConsumerValue(renderer, WEBGPU) || ["bake", "add", "remove", "set", "dispose", "update"]
           .some(name => writtenMembers.has(name))) return false;
-    if (!options.properties.every(p => p.type === "Property" && !p.computed && p.kind === "init" &&
-        ["cubemapSize", "near", "far"].includes(p.key.name) && p.value.type === "Literal" && Number.isFinite(p.value.value))) return false;
     const id = node => node?.type === "Identifier" ? binding(node) : null;
     const origin = cell => cell?.consumerVariable && origins.get(cell)?.length === 1 ? origins.get(cell)[0] : null;
-    const grid = id(method.object), scene = id(sceneArg), init = origin(grid), world = origin(scene);
-    if (init?.type !== "NewExpression" || id(init.callee)?.probeClass !== "LightProbeGrid" ||
-        init.arguments.length !== 6 || init.arguments.some(arg => !["Literal", "Identifier"].includes(arg.type)) ||
-        world?.type !== "NewExpression" || !member(world.callee, "Scene") || world.arguments.length ||
+    const keys = new Set(options.properties.map(p => p.key?.name));
+    const rangeKeys = ["start", "count", "pass"], ranged = rangeKeys.every(key => keys.has(key));
+    const coordinate = arg => {
+      if (!["x", "y", "z"].some(axis => member(arg, axis))) return false;
+      const vector = origin(id(arg.object)), init = parents.get(vector);
+      return vector?.type === "NewExpression" && member(vector.callee, "Vector3") &&
+        closedConsumerValue(vector.callee.object, BASE_NAMESPACE) && init?.type === "VariableDeclarator" &&
+        parents.get(init)?.kind === "const" && vector.arguments.length === 3 &&
+        vector.arguments.every(value => value.type === "Literal" && Number.isFinite(value.value));
+    };
+    // The pinned bake is synchronous. A range can be published during an
+    // animation callback without inserting a yield or observing its result.
+    if (!(awaited?.type === "AwaitExpression" && discarded(awaited) || ranged && discarded(call)) ||
+        keys.size !== options.properties.length || !options.properties.every(p =>
+          p.type === "Property" && !p.computed && p.kind === "init" &&
+          (["cubemapSize", "near", "far"].includes(p.key.name) || ranged && rangeKeys.includes(p.key.name)) &&
+          (p.value.type === "Literal" && Number.isFinite(p.value.value) ||
+            ranged && !["cubemapSize", "near"].includes(p.key.name) &&
+              (id(p.value)?.consumerVariable || p.key.name === "count" && coordinate(p.value))))) return false;
+    const dimension = arg => ["Literal", "Identifier"].includes(arg.type) ||
+      arg.type === "MemberExpression" && !arg.computed && !arg.optional &&
+      (origin(id(arg.object))?.type === "ObjectExpression" || coordinate(arg));
+    const scene = id(sceneArg), world = origin(scene);
+    if (world?.type !== "NewExpression" || !member(world.callee, "Scene") || world.arguments.length ||
         !closedConsumerValue(world.callee.object, BASE_NAMESPACE)) return false;
-    const helperInit = nodes.find(n => n.type === "NewExpression" && id(n.callee)?.probeClass === "LightProbeGridHelper");
-    const assignment = parents.get(helperInit), helper = id(assignment?.id ?? assignment?.left);
-    if (helperInit && (origin(helper) !== helperInit || helperInit.arguments.length !== 1 || id(helperInit.arguments[0]) !== grid))
-      return false;
+    // A scene may bake several rooms. Pair each debug helper with its own
+    // grid binding, including when the room is rebuilt at a new resolution.
+    const grids = new Set(), helpers = new Map(), constructors = new Set();
+    for (const init of nodes) {
+      if (init.type !== "NewExpression") continue;
+      const type = id(init.callee)?.probeClass;
+      if (!type) continue;
+      const assignment = parents.get(init), owner = id(assignment?.id ?? assignment?.left);
+      if (!owner?.consumerVariable || !origins.get(owner)?.includes(init)) return false;
+      if (type === "LightProbeGrid") {
+        if (init.arguments.length !== 6 || !init.arguments.every(dimension)) return false;
+        grids.add(owner);
+      } else if (type === "LightProbeGridHelper" && (init.arguments.length === 1 ||
+          init.arguments.length === 2 && dimension(init.arguments[1]))) {
+        const grid = id(init.arguments[0]);
+        if (helpers.has(owner) && helpers.get(owner) !== grid) return false;
+        helpers.set(owner, grid);
+      } else return false;
+      constructors.add(init);
+    }
+    // GUI changes can dispose a helper, clear it, then construct a new one.
+    // Every non-null definition must come from the verified class.
+    const cleared = node => node?.type === "Literal" && node.value === null;
+    for (const cell of [...grids, ...helpers.keys()]) {
+      if (grids.has(cell) && helpers.has(cell) ||
+          origins.get(cell).some(init => !cleared(init) && !constructors.has(init))) return false;
+    }
+    const linked = new Set(helpers.values());
+    if (!grids.has(id(method.object)) || linked.size !== helpers.size || [...linked].some(grid => !grids.has(grid))) return false;
+    // Every other bake must independently pass this same call-site check.
+    // Only allow it to share the scene if it uses the same renderer binding.
+    const sharedBake = expr => expr?.type === "CallExpression" && member(expr.callee, "bake") &&
+      grids.has(id(expr.callee.object)) && id(expr.arguments[1]) === scene &&
+      id(renderer) && id(expr.arguments[0]) === id(renderer);
     const standalone = (expr, callee) => expr?.type === "CallExpression" && expr.callee === callee && !expr.optional && discarded(expr);
     const write = (expr, left) => expr?.type === "AssignmentExpression" && expr.left === left && expr.operator === "=" && discarded(expr);
+    // A TSL pass retains its scene. Keep that reference local to the
+    // verified pass and its color output, including during a ranged bake.
+    const scenePass = (call, init) => {
+      if (!ranged || call.type !== "CallExpression" || call.optional || id(call.callee)?.tsl !== "pass" ||
+          call.arguments.length !== 2 || call.arguments[1].type !== "Identifier" ||
+          init.type !== "VariableDeclarator" || init.init !== call || parents.get(init)?.kind !== "const" ||
+          !id(init.id)?.consumerVariable || writtenMembers.has("getTextureNode")) return false;
+      const pass = id(init.id);
+      return nodes.every(ref => {
+        if (ref === init.id || id(ref) !== pass) return true;
+        const access = parents.get(ref), use = parents.get(access);
+        return member(access, "getTextureNode") && access.object === ref && use?.type === "CallExpression" &&
+          !use.optional && use.callee === access && !use.arguments.length;
+      });
+    };
+    const aimsAtScene = (position, call) => {
+      if (!member(position, "position") || call?.type !== "CallExpression" || call.optional ||
+          call.arguments.length !== 3 || call.arguments[1] !== position || !member(call.callee, "lookAt") ||
+          writtenMembers.has("lookAt")) return false;
+      const matrix = call.callee.object;
+      return matrix.type === "NewExpression" && !matrix.arguments.length &&
+        member(matrix.callee, "Matrix4") && closedConsumerValue(matrix.callee.object, BASE_NAMESPACE);
+    };
     return nodes.every(ref => {
       if (ref.type.startsWith("Export")) return false;
       if (ref.type !== "Identifier" || ref === method.object || ref === sceneArg) return true;
       const cell = binding(ref), use = parents.get(ref), outer = parents.get(use);
-      if (cell.probeClass) return ref === init.callee || ref === helperInit?.callee || use?.type === "ImportSpecifier";
-      if (cell !== grid && cell !== scene && cell !== helper || localInitialization(ref, use, origin(cell))) return true;
-      if (cell === scene) return use.object === ref && (member(use, "background") && write(outer, use) ||
+      if (cell.probeClass) return constructors.has(use) && use.callee === ref || use?.type === "ImportSpecifier";
+      const grid = grids.has(cell);
+      if (!grid && cell !== scene && !helpers.has(cell)) return true;
+      if (localInitialization(ref, use, origin(cell))) return true;
+      if (cell === scene) return use.arguments?.[1] === ref && sharedBake(use) ||
+        use.arguments?.[0] === ref && scenePass(use, outer) ||
+        aimsAtScene(use, outer) ||
+        use.object === ref && ((member(use, "background") || member(use, "environment") || member(use, "environmentIntensity")) && write(outer, use) ||
           (member(use, "add") || member(use, "remove")) && standalone(outer, use)) ||
         use.arguments?.[0] === ref && member(use.callee, "render") && standalone(use, use.callee) &&
           closedConsumerValue(use.callee.object, WEBGPU);
-      if (use.arguments?.[0] === ref) return use === helperInit ||
+      if (write(use, ref)) return cleared(use.right) || constructors.has(use.right);
+      if (use.arguments?.[0] === ref) return use.type === "NewExpression" && id(use.callee)?.probeClass === "LightProbeGridHelper" ||
         use.arguments.length === 1 && (member(use.callee, "add") || member(use.callee, "remove")) &&
           id(use.callee.object) === scene && standalone(use, use.callee);
-      if (cell === grid && use.right === ref && member(use.left, "probes"))
-        return helper && id(use.left.object) === helper && write(use, use.left);
+      if (grid && use.right === ref && member(use.left, "probes"))
+        return helpers.get(id(use.left.object)) === cell && write(use, use.left);
       if (use.type === "IfStatement" && use.test === ref || use.type === "UnaryExpression" && use.operator === "!") return true;
+      if (use.type === "BinaryExpression" && use.operator === "===" && (cleared(use.right) ||
+          use.right.name === "undefined" && !id(use.right)?.local)) return true;
       if (use.object !== ref) return false;
       if (member(use, "visible") && write(outer, use)) return true;
-      if (member(use, cell === grid ? "dispose" : "update") && standalone(outer, use)) return !outer.arguments.length;
-      if (cell === helper) return member(use, "probes") && write(outer, use) && id(outer.right) === grid;
+      if ((member(use, "dispose") || !grid && member(use, "update")) && standalone(outer, use)) return !outer.arguments.length;
+      if (!grid) return member(use, "probes") && write(outer, use) && id(outer.right) === helpers.get(cell);
+      if (member(use, "resolution") && outer.type === "VariableDeclarator" && outer.init === use)
+        return outer.id.type === "Identifier" && parents.get(outer)?.kind === "const";
+      if (member(use, "bake")) return outer.callee === use && sharedBake(outer);
+      if (member(use, "falloff")) return write(outer, use) && outer.right.type === "Literal" && Number.isFinite(outer.right.value);
       return member(use, "position") && member(outer, "set") && outer.object === use && standalone(parents.get(outer), outer);
+    });
+  }
+  // ProgressiveLightMap retains its renderer. TransformControls retains the
+  // canvas, including a back-reference through getHelper().controls. Accept
+  // only local instances and direct use of their pinned methods.
+  function isSceneAddonInput(call, argument, index) {
+    if (call.type !== "NewExpression" || call.callee.type !== "Identifier") return false;
+    const ctor = binding(call.callee);
+    if (!ctor.sceneAddon || moduleHasRecordReflection || call.arguments.length !== 2) return false;
+    const transform = ctor.sceneAddon === "TransformControls";
+    if (transform ? index !== 1 || (kind(argument) & RESOURCE) !== CANVAS || !closedDomValue(argument) :
+        index !== 0 || !closedConsumerValue(argument, WEBGPU)) return false;
+    const id = n => n?.type === "Identifier" ? binding(n) : null;
+    const origin = c => c?.consumerVariable && origins.get(c)?.length === 1 ? origins.get(c)[0] : null;
+    const assignment = parents.get(call), instance = id(assignment?.id ?? assignment?.left);
+    if (origin(instance) !== call) return false;
+    const member = (n, key) => n?.type === "MemberExpression" && !n.computed && !n.optional && n.property.name === key;
+    const standalone = n => parents.get(n)?.type === "ExpressionStatement";
+    function sceneAdd(add) {
+      if (add?.type !== "CallExpression" || !member(add.callee, "add") || add.arguments.length !== 1 ||
+          add.optional || !standalone(add) || writtenMembers.has("add")) return false;
+      const scene = id(add.callee.object), init = origin(scene);
+      if (init?.type !== "NewExpression" || !member(init.callee, "Scene") || init.arguments.length ||
+          !closedConsumerValue(init.callee.object, BASE_NAMESPACE)) return false;
+      return nodes.every(ref => {
+        if (id(ref) !== scene) return true;
+        const use = parents.get(ref), outer = parents.get(use);
+        return localInitialization(ref, use, init) || use.object === ref && standalone(outer) &&
+          (member(use, "add") && outer.type === "CallExpression" && outer.callee === use ||
+           (member(use, "background") || member(use, "fog")) && outer.type === "AssignmentExpression" && outer.left === use) ||
+          use.type === "CallExpression" && use.arguments[0] === ref && member(use.callee, "render") &&
+            closedConsumerValue(use.callee.object, WEBGPU) && standalone(use);
+      });
+    }
+    return nodes.every(ref => {
+      if (ref.type.startsWith("Export")) return false;
+      const cell = id(ref);
+      if (cell !== instance && cell !== ctor) return true;
+      const use = parents.get(ref), outer = parents.get(use);
+      // An unrelated instance could expose the same prototype. Every other
+      // construction must itself reach this resource check.
+      if (cell === ctor) return use?.type === "ImportSpecifier" || use === call ||
+        use?.type === "NewExpression" && use.callee === ref && use.arguments.length === 2 &&
+        (kind(use.arguments[index]) & RESOURCE) === (transform ? CANVAS : RENDERER);
+      if (localInitialization(ref, use, call)) return true;
+      if (use.object !== ref || use.computed || use.optional || outer?.type !== "CallExpression" ||
+          outer.callee !== use || outer.optional || writtenMembers.has(use.property.name) ||
+          outer.arguments.some(arg => arg.type === "SpreadElement")) return false;
+      if (!transform) return member(use, "addObjectsToLightMap") && outer.arguments.length === 1 ||
+        member(use, "update") && outer.arguments.length === 3 ||
+        member(use, "showDebugLightmap") && outer.arguments.length === 1;
+      return member(use, "attach") && outer.arguments.length === 1 && standalone(outer) ||
+        member(use, "getHelper") && !outer.arguments.length && sceneAdd(parents.get(outer)) ||
+        closedControlsListener(outer, true) && standalone(outer);
     });
   }
   // The pinned generator reads six faces in order. Keep its static method
@@ -3635,6 +3939,12 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
         node.type === "Identifier" && ["eval", "Function", "Reflect"].includes(node.name) && !binding(node).local))
       report(node, "controls-contract-reflection");
     if (consumerContract) {
+      if (consumerContract.inspectorCompute && node.type === "Identifier" && binding(node).dynamicLighting) {
+        const use = parents.get(node);
+        if (use?.type !== "ImportSpecifier" &&
+            !(use?.type === "NewExpression" && use.callee === node && installsLighting(parents.get(use))))
+          report(node, "opaque-inspector-lighting-manager");
+      }
       if (consumerContract.inspectorCompute && node.type === "Identifier" &&
           consumerContract.bindings.has(node.name) && binding(node).sunImport) {
         const use = parents.get(node);
@@ -3783,6 +4093,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
         const helper = localHelper(node);
         if (value & RESOURCE && !isCanvasChildOperation(node, argument) && !isControlsCanvasInput(node, argument, index) && !isPassInput(node, argument, index) && !isComputationInput(node, argument, index) && !isInspectorInput(node, argument, index) && !isPipelineInput(node, argument, index) && !isPmremInput(node, argument, index) && !isCubeCameraInput(node, argument, index) &&
             !isCubeConversion(node, argument, index) && !isProbeInput(node, argument, index) && !isGridBake(node, argument, index) &&
+            !isSplatSort(node, argument, index) && !isSceneAddonInput(node, argument, index) &&
             !isQuadMeshInput(node, argument, index) && !isSceneQuad(node, argument) && !isKtx2LoaderInput(node, argument, index) && !isGuiSettingInput(node, argument, index) &&
             !(helper && (!helper.async || closedHelpers.has(helper)) && index < helper.params.length))
           report(node, "opaque-call-argument");
@@ -3881,7 +4192,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
       if (!names) report(node, "unresolved-resource-member");
       else if (inspectorCanvas && kind(node.object) & RENDERER && names.some(name => !inspectorCanvas.has(name)) &&
           !inspectorLightUse(node) && !inspectorSizeQuery(node) && !inspectorTargetSelection(node) &&
-          !inspectorCanvasState(node) && !inspectorInitThen(node))
+          !inspectorCanvasState(node) && !inspectorInitThen(node) && !inspectorComputeStart(node))
         report(node, "unsupported-inspector-renderer-member");
       else if (kind(node.object) & INSPECTOR_GROUP && !inspectorFolderDisplay(node) &&
           !(parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node &&

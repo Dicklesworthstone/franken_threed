@@ -10,8 +10,9 @@ const Renderer = createWebGPURendererClass(T), N = T.TSL;
 const drain = async renderer => { while (renderer._drain) await renderer._drain; };
 function fixture(t, parameters = {}) {
   const device = geometryDevice(), events = [];
-  Object.assign(device.limits, {maxTextureDimension2D: 8192, maxBindingsPerBindGroup: 1000});
-  device.createTexture = desc => ({dimension: '2d', depthOrArrayLayers: 1, sampleCount: 1, ...desc,
+  Object.assign(device.limits, {maxTextureDimension2D: 8192, maxTextureArrayLayers: 256, maxBindingsPerBindGroup: 1000});
+  device.createTexture = desc => ({dimension: '2d', depthOrArrayLayers: desc.size.depthOrArrayLayers ?? desc.size[2] ?? 1,
+    sampleCount: 1, ...desc,
     width: desc.size.width ?? desc.size[0], height: desc.size.height ?? desc.size[1],
     createView(options = {}) { return {texture: this, ...options}; }, destroy() { this.destroyed = true; }});
   device.createSampler = desc => ({...desc}); device.queue.writeTexture = () => {};
@@ -170,6 +171,54 @@ test('empty arrays and fully filtered views retain source clear and callback beh
   f.renderer.render(f.scene, f.camera); await drain(f.renderer);
   assert.equal(native(f.device).length, 1); assert.equal(updates, 2);
   assert.equal(f.renderer.info.f3d.presentedRenders, 3); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+for (const samples of [0, 4])
+test(`native depth arrays render each accepted camera into its own layer (samples=${samples})`, async t => {
+  const f = fixture(t), target = new T.RenderTarget(60, 40, {depth: 3, useArrayDepthTexture: true, samples});
+  t.after(() => target.dispose());
+  const first = f.mesh('both'), second = f.mesh('right');
+  first.renderOrder = 1; second.renderOrder = 2;
+  f.camera.layers.enable(1); f.camera.cameras[1].layers.enable(1); second.layers.set(1);
+  const order = [];
+  for (const obj of [first, second]) obj.onBeforeRender = () => order.push(obj.name);
+  await f.renderer.init();
+  f.renderer.setRenderTarget(target, 2);
+  f.renderer.render(f.scene, f.camera);
+  f.camera.cameras[0].layers.set(7);
+  f.renderer.render(f.scene, f.camera);
+  f.camera.cameras.length = 0;
+  await f.renderer.waitForGPU();
+  assert.deepEqual(order, ['both', 'right', 'both', 'right']);
+  const passes = f.device.passes.filter(p => p.desc.depthStencilAttachment?.view.texture.width === 60);
+  const color = p => p.desc.colorAttachments[0], depth = p => p.desc.depthStencilAttachment;
+  const layer = p => (color(p).resolveTarget ?? color(p).view).baseArrayLayer;
+  assert.equal(passes.length, 4, 'one pass per camera including a fully filtered layer');
+  assert.deepEqual(passes.filter(p => color(p).loadOp === 'clear').map(layer), [0, 1, 0, 1]);
+  assert.deepEqual(passes.flatMap(p => p.draws.map(() => layer(p))), [0, 1, 1, 1, 1]);
+  assert.deepEqual(indices(f.device), [0, 1, 1, 1, 1]);
+  if (samples) {
+    assert.equal(new Set(passes.map(p => depth(p).view.texture)).size, 2);
+    assert.equal(new Set(passes.map(p => color(p).view.texture)).size, 2);
+  } else for (const pass of passes) assert.equal(depth(pass).view.baseArrayLayer, layer(pass));
+});
+
+test('layered ArrayCamera copies each color layer between its captured prefix and consumer', async t => {
+  const f = fixture(t), target = new T.RenderTarget(60, 40, {depth: 2, useArrayDepthTexture: true});
+  const texture = new T.FramebufferTexture(60, 40);
+  t.after(() => { target.dispose(); texture.dispose(); });
+  const prefix = f.mesh('prefix'), consumer = f.mesh('copy');
+  prefix.renderOrder = 1; consumer.renderOrder = 2;
+  consumer.material.colorNode = N.uniform(.5).onObjectUpdate(({renderer}) => {
+    renderer.copyFramebufferToTexture(texture);
+    return .5;
+  });
+  await f.renderer.init();
+  f.renderer.setRenderTarget(target);
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  assert.deepEqual(f.events.filter(e => e.copy || e.draw.streams.has(0)).map(e => e.copy ? e.copy[0].origin.z : 'draw'),
+    ['draw', 0, 'draw', 'draw', 1, 'draw']);
 });
 
 test('native viewport inheritance, DPR and target depth ranges follow the source backend', async t => {

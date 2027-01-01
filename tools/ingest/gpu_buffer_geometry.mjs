@@ -26,6 +26,8 @@
  * WebGL-only property. Live native updates honor DynamicDrawUsage and copy
  * each requested range in order, without merging gaps or extending zero counts.
  * An immutable source capture already owns its separate range history.
+ * Separate normalized byte and short vectors in those captures use r186's
+ * native vertex conversion and four-byte padded stride.
  * Native Float16BufferAttribute vec2/vec4 inputs retain the pinned uploader's
  * promoted Uint32 bytes and float16 vertex formats, with the promoted stride.
  * They bypass the WebGL half-to-Float32 conversion above.
@@ -63,8 +65,46 @@ const accounts = new WeakMap();
 // Geometry views whose attribute objects, arrays, ranges and layout never change
 // after creation, such as captured bundle generations. Once a residency has
 // accepted one, a later update has nothing left to read, upload or validate.
-const immutableSources = new WeakSet();
-export function declareImmutableGeometrySource(geometry) { immutableSources.add(geometry); return geometry; }
+const immutableSources = new WeakMap();
+export function declareImmutableGeometrySource(geometry, generations) {
+  immutableSources.set(geometry, generations);
+  return geometry;
+}
+
+// Scene roots and passes can share the same captured vertices and indices.
+// Each scene reserves its full byte budget, including room to split on write.
+// Only the final owner may reuse or destroy the original GPU allocation.
+const initialUploads = new WeakMap();
+function leaveInitialUpload(record) {
+  const image = record.initial;
+  if (!image) return true;
+  record.initial = null;
+  return dropInitialUpload(image);
+}
+function dropInitialUpload(image) {
+  if (--image.users) return false;
+  initialUploads.delete(image.array);
+  return true;
+}
+
+// The old pass can retire between synchronous capture and preparation of its
+// replacement. Hold just the accepted immutable images across that gap. The
+// receiving scene still checks the conversion and reserves its own budget.
+export function retainGeometryUploads(device, leases) {
+  const images = new Set();
+  for (const {geometry} of leases) {
+    for (const {array} of immutableSources.get(geometry) ?? []) {
+      const image = initialUploads.get(array);
+      if (image && image.device === device) images.add(image);
+    }
+  }
+  if (!images.size) return null;
+  for (const image of images) image.users++;
+  return () => {
+    for (const image of images) if (dropInitialUpload(image)) image.buffer.destroy();
+    images.clear();
+  };
+}
 
 // Two native layouts (usually depth and color) can select exactly the same
 // private Float32Array generation. Keep both charged buffers. The first user
@@ -204,6 +244,20 @@ function sourceArray(owner) {
 }
 const INTEGER_TYPES = [[Int8Array, 127], [Uint8Array, 255], [Uint8ClampedArray, 255], [Int16Array, 32767], [Uint16Array, 65535],
   [Int32Array, 2147483647], [Uint32Array, 4294967295]];
+function nativeNormalizedVector(source, itemSize) {
+  const type = source.elementType, bytes = type.BYTES_PER_ELEMENT;
+  if (![Int8Array, Uint8Array, Int16Array, Uint16Array].includes(type) ||
+      itemSize < 2 || itemSize > 4 || source.length % itemSize) return null;
+  // WebGPUAttributeUtils pads each separate vector before vertex fetch. The
+  // original component count also matters when two formats both pad to x4.
+  const arrayStride = align4(bytes * itemSize);
+  const prefix = type === Int8Array || type === Int16Array ? 'snorm' : 'unorm';
+  const format = `${prefix}${8 * bytes}x${arrayStride / bytes}`;
+  return {key: `${format}/${itemSize}`, format, arrayStride, byteLength: source.length / itemSize * arrayStride};
+}
+function residentBytes(source, conversion) {
+  return conversion?.byteLength ?? (conversion ? source.length * 4 : source.byteLength);
+}
 /** Element -> f32 conversion for one source storage, or null for exact Float32 bytes. */
 function conversionOf(array, normalized, half) {
   if (half) {
@@ -673,7 +727,8 @@ function createResidency(device, geometry, {
     record.closed = true; record.releasePrivate?.(); retiredRecords.delete(record);
     if (!record.borrowed) {
       leaveImage(record);
-      record.buffer.destroy(); record.column?.destroy(); setAllocatedBytes(allocatedBytes - record.shadow.byteLength);
+      if (leaveInitialUpload(record)) record.buffer.destroy();
+      record.column?.destroy(); setAllocatedBytes(allocatedBytes - record.shadow.byteLength);
       if (sourceAttributeCallbacks && owner) webglHistory(device, owner).residents--;
     }
   }
@@ -838,6 +893,21 @@ function createResidency(device, geometry, {
       uploadShadow(record, from, to, batch);
       return;
     }
+    if (record.conversion?.arrayStride) {
+      if (start === end) return;
+      const packed = new record.elementType(record.shadow.buffer), bytes = packed.BYTES_PER_ELEMENT;
+      const width = record.conversion.arrayStride / bytes, size = record.stride;
+      if (width === size) {
+        packed.set(array.subarray(start, end), start);
+        uploadShadow(record, Math.floor(start * bytes / 4) * 4, align4(end * bytes), batch);
+      } else {
+        // Native padded update ranges have already selected whole vertices.
+        for (let i = start, j = start / size * width; i < end; i += size, j += width)
+          for (let k = 0; k < size; k++) packed[j + k] = array[i + k];
+        uploadShadow(record, start / size * record.conversion.arrayStride, end / size * record.conversion.arrayStride, batch);
+      }
+      return;
+    }
     if (record.conversion) {
       if (end === start) return;
       const floats = new (record.conversion.integer ?? Float32Array)(record.shadow.buffer, start * 4, end - start), element = record.conversion.element;
@@ -961,8 +1031,7 @@ function createResidency(device, geometry, {
           if (!previous) addedCount++;
           continue; // Compute owns allocation, uploads, callbacks and the budget.
         }
-        // Converted storage is one f32 per element; compare in resident bytes.
-        const logical = conversion ? source.length * 4 : source.byteLength;
+        const logical = residentBytes(source, conversion);
         const expanded = divisor > 1 ? Math.ceil(source.length / stride) * stride * divisor * 4 : logical;
         if (!Number.isSafeInteger(expanded)) fail('LIMIT', 'Expanded attribute size exceeds the safe integer range');
         const existing = records.get(owner), size = Math.max(4, align4(expanded));
@@ -998,7 +1067,7 @@ function createResidency(device, geometry, {
             const donor = restorable(owner) && instanceHistory.eligible(entry)
               ? instanceHistory.releasedView?.(geometry, owner) : instanceHistory.idleSource?.(geometry, owner, registry === instanceStates);
             const prior = donor && !shape.owners.has(donor) && records.get(donor);
-            if (prior && !prior.borrowed && !prior.conversion && prior.divisor === 1 && !!prior.column === (entry === split) &&
+            if (prior && !prior.initial && !prior.borrowed && !prior.conversion && prior.divisor === 1 && !!prior.column === (entry === split) &&
                 (prior.releasePrivate || (prior.historyRevision !== undefined && restorable(donor))) &&
                 prior.elementType === source.elementType && prior.logicalBytes === logical && !prior.shadowStale) {
               (released ??= new Map()).set(owner, donor);
@@ -1020,7 +1089,7 @@ function createResidency(device, geometry, {
           if (records.has(owner) || released?.has(owner) || stepMode !== 'vertex' || conversion ||
               source.elementType !== Float32Array || source.byteLength < 64 * 1024 || !programHistory.eligible(entry)) continue;
           for (const [donor, record] of records) {
-            if (record.buffer !== current.vertexBuffers[slot] || record.releasePrivate || record.historyRevision === undefined ||
+            if (record.buffer !== current.vertexBuffers[slot] || record.initial || record.releasePrivate || record.historyRevision === undefined ||
                 record.elementType !== Float32Array || record.logicalBytes !== source.byteLength || record.conversion ||
                 record.shadowStale || !restorable(donor) || shape.owners.has(donor) ||
                 programHistory.hasSelectedView(donor, shape.owners)) continue;
@@ -1062,11 +1131,11 @@ function createResidency(device, geometry, {
         if (record && record.version !== -1 && (record.version < owner.version || entry.dynamicUpload))
           checkRanges(owner, array.length, sourceAttributeCallbacks);
         const fresh = !record;
-        let imageResident = false;
+        let imageResident = false, publishUpload = false;
         if (fresh) {
           const divisor = entry.divisor ?? 1;
           const size = Math.max(4, align4(divisor > 1 ? Math.ceil(array.length / entry.stride) * entry.stride * divisor * 4
-            : entry.conversion ? array.length * 4 : array.byteLength));
+            : residentBytes(array, entry.conversion)));
           const donor = released?.get(owner), prior = donor && records.get(donor);
           let historyRevision;
           if (prior) {
@@ -1088,19 +1157,43 @@ function createResidency(device, geometry, {
           }
           // Topology and spatial caches follow the physical bytes. A new
           // owner's source version and callback history are independent.
-          const shadow = prior?.shadow ?? new Uint8Array(size);
+          // Ordinary scene captures share their immutable typed array across
+          // attribute selections. Locations and strides can differ, but the
+          // device and the exact byte conversion must both agree.
+          // A live WebGL draw can join the same initial image as the queued
+          // draws. Its own history check below still honors newer versions.
+          const accepted = immutable && !sourceAttributeCallbacks ? array :
+            shape.indexOwner && programHistory?.retainedImage?.(entry, array);
+          const share = accepted && !prior && ledger && sceneOwnedBuffers && accepted.byteLength === array.byteLength &&
+            (owner === shape.indexOwner || entry.stepMode === 'vertex' &&
+              (entry.conversion?.arrayStride || entry.conversion?.integer || (!entry.conversion && array instanceof Float32Array)));
+          const image = share ? initialUploads.get(accepted) : null;
+          const initial = image && image.device === device && image.key === entry.conversion?.key ? image : null;
+          publishUpload = share && !image;
+          const shadow = prior?.shadow ?? initial?.shadow ?? new Uint8Array(size);
           const columnBytes = entry === split ? array.byteLength / 4 : 0;
-          record = {buffer: prior?.buffer ?? native(() => device.createBuffer({label, size: size - columnBytes, usage: 4|8|16|32})),
+          record = {buffer: prior?.buffer ?? initial?.buffer ?? native(() => device.createBuffer({label, size: size - columnBytes, usage: 4|8|16|32})),
             column: prior?.column,
-            shadow, logicalBytes: entry.conversion ? array.length * 4 : array.byteLength, elementType: array.constructor,
+            shadow, logicalBytes: residentBytes(array, entry.conversion), elementType: array.constructor,
             conversion: entry.conversion, divisor, stride: entry.stride, version: -1, historyRevision,
             rangeItemSize: entry.rangeItemSize,
-            shadowEnd: prior?.shadowEnd ?? 0, lastUpload: prior?.lastUpload,
+            // A joining draw didn't issue the original writes. If it becomes
+            // the last owner, trimming must still include the old nonzero tail.
+            shadowEnd: prior?.shadowEnd ?? initial?.shadow.byteLength ?? 0, lastUpload: prior?.lastUpload,
             revision: owner === shape.indexOwner && prior ? prior.revision : 0};
           // Own the allocation even when an upload callback throws; retry the
           // initial upload without retaining an orphan native buffer.
           records.set(owner, record);
-          if (!prior) { setAllocatedBytes(allocatedBytes + size); stats.allocations++; }
+          if (!prior) setAllocatedBytes(allocatedBytes + size);
+          if (initial) {
+            initial.users++;
+            record.initial = initial;
+            if (programHistory) record.historyRevision = programHistory.imageRevision(owner, accepted);
+            record.readonlyShadow = initial.readonlyShadow;
+            record.revision = initial.revision;
+            imageResident = true;
+            followUpload(initial.ready);
+          } else if (!prior) stats.allocations++;
           if (sourceAttributeCallbacks) webglHistory(device, owner).residents++;
           // The first buffer is already owned if the second allocation fails.
           if (!prior && columnBytes) {
@@ -1118,12 +1211,13 @@ function createResidency(device, geometry, {
         }
         if (!sky && sourceAttributeCallbacks && instanceHistory?.eligible(entry)) {
           const position = registry === states && shape.streams[0] === entry;
-          const writeSpan = sceneOwnedBuffers && !record.conversion && record.divisor === 1 &&
+          const writeSpan = !record.initial && sceneOwnedBuffers && !record.conversion && record.divisor === 1 &&
             array instanceof Float32Array && array.byteLength >= 64 * 1024
             ? (start, words) => writeAlignedWords(record, start, words, position)
             : undefined;
           const state = instanceHistory.upload(owner, (accepted, ranges) => {
-            if (!ranges) {
+            if (record.initial || !ranges) {
+              if (record.initial) splitInitialUpload(record);
               write(record, accepted, 0, accepted.length, true);
               return;
             }
@@ -1135,9 +1229,19 @@ function createResidency(device, geometry, {
         } else if (fresh && !sky) {
           if (!imageResident) write(record, array, 0, array.length, true);
           record.version = acknowledgeUpload(owner, array, sourceAttributeCallbacks);
+          if (publishUpload && !initialUploads.has(array)) {
+            record.initial = {array, device, key: entry.conversion?.key, users: 1, ready: pending,
+              buffer: record.buffer, shadow: record.shadow, readonlyShadow: record.readonlyShadow, revision: record.revision};
+            initialUploads.set(array, record.initial);
+          }
         } else if (record.version < owner.version || entry.dynamicUpload) {
           const ranges = owner.updateRanges;
-          if (record.version === -1 || ranges.length === 0) write(record, array, 0, array.length, true);
+          // A captured view already contains the complete new image,
+          // including stale neighbors of any partial public update.
+          if (programHistory && record.initial) {
+            splitInitialUpload(record);
+            write(record, array, 0, array.length, true);
+          } else if (record.version === -1 || ranges.length === 0) write(record, array, 0, array.length, true);
           else {
             if (sourceAttributeCallbacks) mergeRanges(ranges);
             const size = record.rangeItemSize;
@@ -1375,7 +1479,7 @@ function createResidency(device, geometry, {
           nextEntry.conversion?.key !== record.conversion?.key ||
           (nextEntry.divisor ?? 1) !== record.divisor ||
           nextEntry.stride !== record.stride) return false;
-      const logical = nextEntry.conversion ? nextEntry.source.length * 4 : nextEntry.source.byteLength;
+      const logical = residentBytes(nextEntry.source, nextEntry.conversion);
       if (logical !== record.logicalBytes) return false;
       const existing = mapping.get(nextEntry.owner);
       if (existing) return existing.record === record;
@@ -1408,6 +1512,18 @@ function createResidency(device, geometry, {
     pending = Promise.all([pending, ready]).then(() => {}, error => { throw stop(error); });
     pending.catch(() => {});
   }
+  function splitInitialUpload(record) {
+    if (record.initial?.users > 1) {
+      // Keep the old lease intact until allocation succeeds. On failure
+      // native() retires this handle without invalidating its siblings.
+      const size = record.shadow.byteLength, shadow = new Uint8Array(size);
+      record.buffer = native(() => device.createBuffer({label, size, usage: 4|8|16|32}));
+      record.shadow = shadow;
+      record.readonlyShadow = false;
+      stats.allocations++;
+    }
+    leaveInitialUpload(record);
+  }
   function replaceImmutable(nextGeometry) {
     const plan = planImmutableReplacement(nextGeometry);
     if (!plan) return false;
@@ -1425,6 +1541,7 @@ function createResidency(device, geometry, {
         const array = entry.array;
         if (!sameArray || record.shadowStale) {
           const before = record.buffer;
+          splitInitialUpload(record);
           followUpload(leaveImage(record));
           const shareable = entry.stride && !record.shadowStale && !record.conversion && record.divisor === 1 &&
             array instanceof Float32Array && array.byteLength >= 16 * 1024 &&
@@ -1473,7 +1590,7 @@ function createResidency(device, geometry, {
         readIndex: indexData ? i => indexData[integer(i, 0, nextShape.indexCount - 1, 'resident index')] : null,
         layouts: nextShape.layouts, signature: nextShape.signature, channels: nextShape.channels,
         vertexBuffers: swapped ? Object.freeze(nextShape.streams.map(stream => records.get(stream.owner).buffer)) : current.vertexBuffers,
-        vertexCount: nextShape.vertexCount, indexBuffer: current.indexBuffer,
+        vertexCount: nextShape.vertexCount, indexBuffer: indexRecord?.buffer ?? null,
         indexFormat: nextShape.indexFormat, indexCount: nextShape.indexCount, generation,
         ...(nextShape.instanceCapacity !== undefined ? {instanceCapacity: nextShape.instanceCapacity, instanced: nextShape.instanced} : {}),
       });
@@ -1619,7 +1736,11 @@ function describeProgram(program, attributeTypes, topology, privateAttribute) {
       // r186 promotes the wrapper's public array to Uint32, but still reads
       // half-word vertex formats with the promoted stride. Keep those bytes
       // and formats intact; converting each Uint16 value would change pixels.
-      const conversion = borrowed || nativeHalf ? null : intType ? integerConversionOf(source.kind, a.scalar) : conversionOf(source.kind, attribute.normalized === true, attribute.isFloat16BufferAttribute === true);
+      const packed = attributeTypes === 'webgpu' && !borrowed && immutableSources.has(geometry) &&
+        a.locations === 1 && !attribute.isInterleavedBufferAttribute && attribute.normalized === true
+        ? nativeNormalizedVector(source, attribute.itemSize) : null;
+      const conversion = packed ?? (borrowed || nativeHalf ? null : intType ? integerConversionOf(source.kind, a.scalar) :
+        conversionOf(source.kind, attribute.normalized === true, attribute.isFloat16BufferAttribute === true));
       const perInstance = attribute.isInstancedBufferAttribute === true || owner.isInstancedInterleavedBuffer === true;
       // The pinned WebGPU backend uses instance step mode directly and ignores
       // meshPerAttribute. Repetition belongs only to the WebGL program route.
@@ -1653,10 +1774,11 @@ function describeProgram(program, attributeTypes, topology, privateAttribute) {
           entry.directMatrix=owner===attribute;
         }
       }
-      entry.requiredBytes = Math.max(entry.requiredBytes, count ? ((count - 1) * stride + offset + itemSize) * 4 : 0);
+      entry.requiredBytes = Math.max(entry.requiredBytes, packed ? count * packed.arrayStride :
+        count ? ((count - 1) * stride + offset + itemSize) * 4 : 0);
       for (let k = 0; k < columns; k++)
         entry.attributes.push({shaderLocation: a.location + k, offset: (offset + k * width) * 4,
-          format: (nativeHalf ? 'float16' : intType ? (a.scalar === 'uint' ? 'uint32' : 'sint32') : 'float32') + (width === 1 ? '' : 'x' + width)});
+          format: packed?.format ?? (nativeHalf ? 'float16' : intType ? (a.scalar === 'uint' ? 'uint32' : 'sint32') : 'float32') + (width === 1 ? '' : 'x' + width)});
     }
     const index = geometry.index ?? null;
     let indexOwner = null, indexFormat = null, indexCount = 0;
@@ -1677,7 +1799,7 @@ function describeProgram(program, attributeTypes, topology, privateAttribute) {
     }
     const streams = [...owners.values()].filter(e => e.stride !== 0);
     streams.sort((x, y) => Math.min(...x.attributes.map(v => v.shaderLocation)) - Math.min(...y.attributes.map(v => v.shaderLocation)));
-    const layouts = Object.freeze(streams.map(e => Object.freeze({arrayStride: e.stride * 4, stepMode: e.stepMode,
+    const layouts = Object.freeze(streams.map(e => Object.freeze({arrayStride: e.conversion?.arrayStride ?? e.stride * 4, stepMode: e.stepMode,
       attributes: Object.freeze(e.attributes.sort((x, y) => x.shaderLocation - y.shaderLocation).map(Object.freeze))})));
     // r186 renderBufferDirect: without index or position, the draw range alone
     // bounds the vertex count (an infinite range draws nothing).

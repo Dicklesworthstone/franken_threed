@@ -60,6 +60,7 @@ import {createThreeNodePrograms, closeThreeNodeFreeSnapshot} from './three_node_
 import {inspectThreeMRT} from './three_node_passes.mjs';
 import {captureThreeNodeScene} from './three_node_scene_capture.mjs';
 import {createThreeNodeBundles} from './three_node_bundles.mjs';
+import {retainGeometryUploads} from './gpu_buffer_geometry.mjs';
 import {createThreeOcclusionQueries} from './three_occlusion_queries.mjs';
 import {assertThreeNativeTargetWrite, captureThreeShadowMaterialState} from './three_node_shadows.mjs';
 import {createThreeNodeBackgrounds} from './three_node_background.mjs';
@@ -529,6 +530,11 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     fail('OPTIONS', 'Expected positive renderer transfer byte and request limits');
   if (!Number.isSafeInteger(maxPendingRenders) || maxPendingRenders < 1)
     fail('OPTIONS', 'Expected a positive pending renderer request limit');
+  // A captured upload is charged to both its geometry history and the
+  // unfinished frame. Honor a larger explicit scene budget in both places.
+  // Small geometry limits must still leave room for uniforms and textures.
+  const maxNodeCaptureBytes = Number.isSafeInteger(sceneLimits.maxGeometryBytes)
+    ? Math.max(MAX_NODE_CAPTURE_BYTES, sceneLimits.maxGeometryBytes) : MAX_NODE_CAPTURE_BYTES;
   if (exactBackend !== null && typeof exactBackend !== 'function') fail('OPTIONS', 'exactBackend must be a renderer constructor');
   if (loadRustCore !== null && typeof loadRustCore !== 'function') fail('OPTIONS', 'loadRustCore must initialize the shared Rust runtime');
   if (typeof targetTextureFlipY !== 'boolean') fail('OPTIONS', 'Expected a target sampling orientation');
@@ -1478,7 +1484,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         if (typeof read === 'function') Object.defineProperty(this.info.f3d, key, {value: read});
       }
       this._renderUid = 0;
-      const timestamps = this._timestamps = createThreeTimestampQueries({getDevice: () => this._device,
+      const timestamps = this._timestamps = createThreeTimestampQueries({getDevice: () => this._device, autoResolve: true,
         enabled: () => this._backend?.trackTimestamp === true, signal: this._targetLifetime.signal, warn: THREE.warnOnce});
       this._backend = Object.defineProperties(createThreeBackendOperations(this), Object.getOwnPropertyDescriptors({isWebGPUBackend: true, isF3DBackend: true, device: null, trackTimestamp: parameters.trackTimestamp === true,
         renderer: null, parameters: this._parameters, domElement: this._canvasTarget.domElement,
@@ -2121,10 +2127,13 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           key: JSON.stringify([space, canvasKey])});
       }
       const management = THREE.ColorManagement, workingColorSpace = this._workingColorSpace();
+      // With matching sRGB spaces r186 writes already encoded values directly
+      // to an unorm view. Neither a transfer shader nor an sRGB view is needed.
+      const encodedSRGB = workingColorSpace === SRGBColorSpace && space === SRGBColorSpace;
       if (management) {
         if (typeof workingColorSpace !== 'string' || !management.spaces[workingColorSpace])
           fail('UNSUPPORTED', `Native working color space is not registered: ${workingColorSpace}`);
-        if (management.getTransfer(workingColorSpace) !== THREE.LinearTransfer)
+        if (!encodedSRGB && management.getTransfer(workingColorSpace) !== THREE.LinearTransfer)
           fail('UNSUPPORTED', 'Native rendering requires a linear working color space');
       }
       let transfer = space === SRGBColorSpace ? 'srgb' : 'linear', matrix = null;
@@ -2139,7 +2148,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         const sourceTransfer = management.getTransfer(space);
         if (sourceTransfer !== THREE.LinearTransfer && sourceTransfer !== THREE.SRGBTransfer)
           fail('UNSUPPORTED', 'Native output color spaces require the source linear or sRGB transfer');
-        transfer = sourceTransfer === THREE.SRGBTransfer ? 'srgb' : 'linear';
+        transfer = !encodedSRGB && sourceTransfer === THREE.SRGBTransfer ? 'srgb' : 'linear';
         if (management.getPrimaries(workingColorSpace) !== management.getPrimaries(space)) {
           // Preserve the pinned node's matrix construction and column ordering,
           // rather than substituting a separately derived color-science matrix.
@@ -2152,11 +2161,11 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       // An explicitly selected source transform owns the entire output curve.
       // Automatic P3 presentation only changes the final primaries. It needs
       // the same plain canvas view, while studio keeps its exposure and tone map.
-      const sourceTransform = !standard || !enabled || matrix !== null;
+      const sourceTransform = encodedSRGB || !standard || !enabled || matrix !== null;
       const autoDisplayP3 = !resolvedVisualPreset.isParity &&
         resolvedVisualPreset.output.preferDisplayP3 === true &&
         Boolean(resolvedVisualPreset.output.outputColorMatrix) &&
-        enabled &&
+        enabled && !encodedSRGB &&
         space === SRGBColorSpace &&
         matrix === null &&
         typeof globalThis.matchMedia === 'function' &&
@@ -3338,6 +3347,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         }
         request.programTextures = this._captureFramebufferBindings();
         request.releaseDestination = destination === this ? null : this._targets.retainGeneration(destination);
+        if (nodeFrame && destination !== this && !destination._dispatcher && this._targets.replacesPreservedTarget(destination))
+          request.releaseGeometryUploads = retainGeometryUploads(this._device, nodeFrame.bundleGeometries);
         request.releaseCanvas = this._canvases.retain(canvasTarget, canvas);
         // Compilation does not execute GL state. Publish a render's token only
         // after all captures succeed, preserving explicit pass calls around
@@ -3839,7 +3850,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           maxUniformBytes: (() => {
             // Nested captures (a shadow map inside a camera's render) admit
             // against what earlier unfinished captures left; say so plainly.
-            const remaining = MAX_NODE_CAPTURE_BYTES - this._nodeCaptureBytes;
+            const remaining = maxNodeCaptureBytes - this._nodeCaptureBytes;
             if (remaining < 0) fail('LIMIT', 'Unfinished native captures already hold more than the capture byte budget');
             return remaining;
           })()});
@@ -3913,6 +3924,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         for (const lease of captured.bundleGeometries ?? []) lease.release();
         this._nodeCaptureBytes -= captured.bytes; request.nodeFrame = null;
       }
+      request.releaseGeometryUploads?.(); request.releaseGeometryUploads = null;
       request.releaseDestination?.(); request.releaseDestination = null;
       request.releaseCanvas?.(); request.releaseCanvas = null;
       request.releaseOutputQuad?.(); request.releaseOutputQuad = null;
@@ -3985,6 +3997,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         if (request.materialFrame?.shadowFrame?.preparation()) return this._defer(request);
         if (captured?.textureOwner?.preparation(captured.textureUses, true)) return this._defer(request);
         this._submit(request);
+        request.materialFrame?.instanceFrame?.publishMatrices();
         trackCanvasOutput(this, request, false);
         request.materialFrame?.instanceFrame?.publishLod(); request.materialFrame?.shadowFrame?.publish(); this._releaseRequest(request);
       }
@@ -4249,7 +4262,13 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
               }
               colorMipmaps.splice(0, colorMipmaps.length, ...selected);
             } : undefined;
-            this._targets.render(destination, (attachments, framebuffer, depthbuffer) => destination._dispatcher.render({scene, camera, overrideMaterial, matricesUpdated, nodeFrame, backgroundState, materialFrame, excludedObjects: hiddenObjects, sortState, onDrawCallbacks}, {...targetFrame, ...attachments}, framebuffer, depthbuffer),
+            this._targets.render(destination, (attachments, framebuffer, depthbuffer, layerFrame) => {
+              const output = {...targetFrame, ...attachments};
+              if (layerFrame && output.arrayCamera && !this._shaderEncodedOutput && !clearOnly)
+                output.arrayCamera = {...output.arrayCamera, layerFrame};
+              return destination._dispatcher.render({scene, camera, overrideMaterial, matricesUpdated, nodeFrame, backgroundState,
+                materialFrame, excludedObjects: hiddenObjects, sortState, onDrawCallbacks}, output, framebuffer, depthbuffer);
+            },
               {mipLevel, face, generateMipmaps: generateCubeMipmaps, generateColorMipmaps: colorMipmaps,
                 resolveColor, discardColor: discardsColor(targetFrame)});
             // Pinned Renderer tracks this per target, including color-only
@@ -4432,7 +4451,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         if (profile === undefined) profile = roomCandidate(request.scene, sky, this._device?.limits);
         return profile;
       };
-      const remaining = MAX_NODE_CAPTURE_BYTES - this._nodeCaptureBytes;
+      const remaining = maxNodeCaptureBytes - this._nodeCaptureBytes;
       const captured = captureRoomMasks(frame, request.nodeFrame, this._roomMaps, this._shaderEncodedOutput,
         room, remaining, inputs, this._roomShapes);
       if (captured === false) fail('LIMIT', 'Pending room maps exceed the capture byte budget');
@@ -4581,6 +4600,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         }
         this._countWebGLRender(request.programFrame, request.materialFrame?.instanceFrame?.primitives);
       }
+      request.materialFrame?.instanceFrame?.publishMatrices();
       if (request.framebufferCopy) this._canvasOutputs?.clear();
       trackCanvasOutput(this, request, true);
       if (request.destination === this && request.canvasFrameToken) request.canvasFrameToken.pending++;

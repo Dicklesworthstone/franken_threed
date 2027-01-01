@@ -36,7 +36,7 @@ export function inspectThreeNativeShadowGraph(three, node, light) {
   return node;
 }
 
-/** CSM's private casters are Object3D instances, not scene Light instances.
+/** CSM and TileShadowNode use private Object3D casters outside the scene light list.
  * Record actual source builder ancestry before those ShadowNodes are expanded.
  * A type/name flag alone never authorizes a virtual caster: its ancestor must
  * subsequently be the shadow graph selected by an admitted analytic light.
@@ -65,11 +65,20 @@ export function captureThreeNativeShadowGraphs(three, builder) {
         replacements.set(root, analytic.light);
       }
     }
+    let tiled;
     for (const [node, candidates] of ancestors) {
       const root = [...candidates].find(candidate => roots.has(candidate));
-      if (root) children.set(node, Object.freeze({root, parentLight: roots.get(root), light: node.light, shadow: node.shadow}));
+      if (!root) continue;
+      const tile = node.updateBeforeType === 'none' ? {layer: node.depthLayer, target: node.shadowMap, camera: node.shadow.camera} : null;
+      const child = Object.freeze({root, parentLight: roots.get(root), light: node.light, shadow: node.shadow, tile});
+      children.set(node, child);
+      if (tile) {
+        tiled ??= new Map();
+        if (!tiled.has(root)) tiled.set(root, new Map());
+        tiled.get(root).set(node, child);
+      }
     }
-    return {roots, children, replacements};
+    return {roots, children, replacements, tiled};
   };
 }
 
@@ -122,6 +131,22 @@ export function registerThreeNativeShadow(three, renderer, node, provenance = nu
   inspectThreeNativeShadowFilter(node.shadow);
   if (node.shadow.shadowNode != null && node.shadow.shadowNode !== node)
     reject('Shadow replacement nodes require an explicit native adapter');
+  // TileShadowNode fits every child but schedules one ArrayCamera render from
+  // the parent. The child only samples its assigned layer and never schedules
+  // a separate shadow pass. Check the actual result of setupRenderTarget.
+  const tiled = virtual && provenance.tile;
+  if (tiled) {
+    const {root, parentLight} = provenance, {cameraArray, shadowMap} = root, layer = node.depthLayer;
+    if (root.originalLight !== parentLight || root.updateBeforeType !== 'render' || node.updateBeforeType !== 'none' ||
+        tiled.layer !== layer || tiled.target !== shadowMap || tiled.camera !== node.shadow.camera ||
+        !(cameraArray instanceof three.ArrayCamera) || !(shadowMap instanceof three.RenderTarget) ||
+        !shadowMap.useArrayDepthTexture || shadowMap.depth !== cameraArray.cameras.length ||
+        shadowMap !== node.shadowMap || shadowMap !== node.shadow.map ||
+        !Number.isInteger(layer) || layer < 0 || layer >= shadowMap.depth ||
+        root._shadowNodes?.[layer] !== node || root.lights?.[layer] !== node.light ||
+        cameraArray.cameras[layer] !== node.shadow.camera)
+      reject('Tiled shadow receivers require their source array target, camera and layer');
+  }
   const passSource = point ? three.PointShadowNode.prototype : source;
   if (['setup', 'updateBefore', 'updateShadow', 'dispose', '_reset', 'getShadowFilterFn', 'setupShadowCoord', 'setupShadowFilter']
       .some(key => node[key] !== passSource[key]) ||
@@ -129,17 +154,19 @@ export function registerThreeNativeShadow(three, renderer, node, provenance = nu
         .some(key => node[key] !== base[key]) ||
       ['getUpdateBeforeType', 'getUpdateType', 'getUpdateAfterType', 'updateReference']
         .some(key => node[key] !== three.Node.prototype[key]) ||
-      node.updateBeforeType !== 'render' || node.updateType !== 'none' || node.updateAfterType !== 'none')
+      (!tiled && node.updateBeforeType !== 'render') || node.updateType !== 'none' || node.updateAfterType !== 'none')
     reject('Native shadow nodes must retain the pinned source lifecycle');
-  if ((ordinary || point) && ['setupRenderTarget', 'setupShadow', 'renderShadow', 'vsmPass'].some(key => node[key] !== passSource[key]))
+  if ((ordinary || point) && (!tiled && node.setupRenderTarget !== passSource.setupRenderTarget ||
+      ['setupShadow', 'renderShadow', 'vsmPass'].some(key => node[key] !== passSource[key])))
     reject('Native directional, spot and point shadows require the pinned source pass construction');
   if (sun && (node.shadow.getViewportCount() !== 2 || node.shadow.getFrameExtents().x !== 2 ||
       node.shadow.getFrameExtents().y !== 1))
     reject('Native SunLight shadows require the source two-cascade horizontal atlas');
-  const renderObject = node.getShadowRenderObjectFunction(renderer, node.shadow);
+  const owner = tiled ? provenance.root : node;
+  const renderObject = owner.getShadowRenderObjectFunction(renderer, node.shadow);
   let functions = renderFunctions.get(renderer);
   if (!functions) renderFunctions.set(renderer, functions = new WeakMap());
-  functions.set(renderObject, {node, renderObject, material: node.getShadowMaterial()});
+  functions.set(renderObject, {node: owner, renderObject, material: owner.getShadowMaterial()});
   return true;
 }
 
@@ -159,11 +186,25 @@ export function getThreeNativeShadowPass(renderer, overrideMaterial, renderObjec
  * for a rejected recursive render. Restore that state when native admission
  * fails, while leaving successful source updates completely source-controlled.
  */
-export function updateThreeNativeShadow(three, renderer, node, frame) {
+export function updateThreeNativeShadow(three, renderer, node, frame, tiles = null) {
   // The pinned NodeFrame and ShadowNode can both skip a before-update. Dormant
   // mapSize edits must not request a resize that the source would never perform.
   // Leave update-marker changes to NodeFrame even on these skipped paths.
   const update = () => frame.updateBeforeNode(node);
+  if (tiles) {
+    if (frame.updateBeforeMap.get(node)?.renderId === frame.renderId) return update();
+    // The children have no updateBefore of their own. Recheck the captured
+    // layer assignments at the parent's update boundary, before any callbacks.
+    for (const [child, provenance] of tiles) registerThreeNativeShadow(three, renderer, child, provenance);
+    const scene = frame.scene, state = three.RendererUtils.saveRendererAndSceneState(renderer, scene);
+    const cameras = node.cameraArray.cameras, masks = cameras.map(camera => camera.layers.mask);
+    try { return update(); }
+    catch (error) {
+      cameras.forEach((camera, i) => { camera.layers.mask = masks[i]; });
+      three.RendererUtils.restoreRendererAndSceneState(renderer, scene, state);
+      throw error;
+    }
+  }
   if (renderer._isPreCompiling === true || !(node.shadow.needsUpdate || node.shadow.autoUpdate) ||
       node._cameraFrameId.get(frame.camera) === frame.frameId ||
       (frame.updateBeforeMap.get(node)?.renderId ?? 0) === frame.renderId)

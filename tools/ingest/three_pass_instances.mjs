@@ -315,6 +315,9 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     }
     const projectedDraws = projectUploads && new Map();
     function selectRange(source, shape, material, group) {
+      // WebGLRenderer.renderObject writes the camera matrices before
+      // renderBufferDirect tests the index and draw range.
+      candidates.get(source).projected = true;
       const effective = frame.overrideMaterial && material.allowOverride === true ? frame.overrideMaterial : material;
       const wireframe = source.isMesh && wireframes.get(effective);
       // The shadow pass uses the original material even under an override.
@@ -463,6 +466,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
           candidate.geometry = current;
           geometries.set(object, current);
           selectedMaterials.delete(object);
+          candidate.projected = false;
           geometryChanged = true;
         }
         if (candidate && (replaced || before !== now || now && (object.frustumCulled || !selected.has(object)))) {
@@ -594,6 +598,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
         shape.edgePlan = undefined;
         for (const {source, selections} of draws) {
           selectedMaterials.delete(source);
+          candidates.get(source).projected = false;
           if (!selected.has(source)) continue;
           for (const draw of selections) if (draw.visible) selectRange(source, shape, draw.material, draw.group);
         }
@@ -703,7 +708,8 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       frame.objects.set(view, active ? materials : null);
       const bounds = candidate.instanced || candidate.skinned ? source : candidate.geometry;
       if (deformationObjects.has(source)) deformations.add(view);
-      packets.push({state, captured, count: source.count, geometry: geometryPackets.get(candidate.geometry)?.view ?? candidate.geometry,
+      packets.push({state, captured, drawSource: active && candidate.projected && !frame.shadowOnly ? source : null,
+        count: source.count, geometry: geometryPackets.get(candidate.geometry)?.view ?? candidate.geometry,
         center: source.isSprite ? new three.Vector2().copy(source.center) : null,
         morphTexture: candidate.instanced ? morphInputs.get(source.morphTexture)?.texture ?? null : null,
         influences: candidate.morph && !candidate.instanced ? source.morphTargetInfluences.slice() : undefined, skin: candidate.skinned ? {
@@ -730,6 +736,14 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       geometrySafe: capturedVertices => [...geometryPackets.values()].every(packet => packet.safe(capturedVertices)),
       deformationSafe: () => [...skeletonPackets.values()].every(packet => packet.safe()) &&
         [...morphInputs.keys()].every(texture => isOrdinaryPassMorphTexture(three, texture)),
+      publishMatrices() {
+        // Public r186 state is synchronous. Later preparation and submission
+        // write only the private view, even if the camera or source changes.
+        for (const {drawSource, matrixWorld} of packets) if (drawSource) {
+          drawSource.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse, matrixWorld);
+          drawSource.normalMatrix.getNormalMatrix(drawSource.modelViewMatrix);
+        }
+      },
       publishLod() {
         if (released || publishedLod) return;
         // The renderer calls this only once all request captures and queue

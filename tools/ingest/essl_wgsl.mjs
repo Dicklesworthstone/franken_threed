@@ -780,7 +780,10 @@ class Unit {
       '  out.f3d_point_coord = vec2<f32>(0.5 + 0.5 * f3d_corner.x, 0.5 - 0.5 * f3d_corner.y);'];
     lines.push(`@vertex fn f3d_vertex(${fields.length ? 'input: F3DVertexIn' : ''}) -> F3DVertexOut {`,
       ...copy.map(x => '  ' + x), ...initLines.map(x => '  ' + x), `  ${this.mainName()}();`, '  var out: F3DVertexOut;',
-      clipDepth === 'gl' ? '  out.f3d_position = vec4<f32>(f3d_Position.xy, (f3d_Position.z + f3d_Position.w) * 0.5, f3d_Position.w);'
+      // Remap the completed GL clip vector. On Metal the scalar sum can
+      // contract with the projection and change which touching face wins
+      // the depth test (r186 webgl_materials_video under camera motion).
+      clipDepth === 'gl' ? '  out.f3d_position = vec4<f32>(f3d_Position.xy, dot(f3d_Position.zw, vec2<f32>(0.5)), f3d_Position.w);'
         : '  out.f3d_position = f3d_Position;',
       ...pointLines, ...(this.shared.glRows ? ['  out.f3d_position.y = -out.f3d_position.y;'] : []), ...outCopy.map(x => '  ' + x), '  return out;', '}');
     return lines;

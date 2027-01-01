@@ -236,6 +236,23 @@ test('native shadow intent promotes default mesh materials without changing fixe
     assert.deepEqual(result.draws.map(draw => draw.object), [ordinary, native]);
   }
 });
+test('ordinary directional shadow inspection preserves source object IDs and rejects overridden hooks', t => {
+  for (const custom of [false, true]) {
+    const f = rig(t), light = new THREE.DirectionalLight();
+    f.renderer.shadowMap = {enabled: true, type: THREE.PCFShadowMap};
+    light.castShadow = true;
+    if (custom) light.shadow.updateMatrices = () => assert.fail('inspection ran the shadow hook');
+    f.scene.add(light);
+    const mesh = f.mesh([new THREE.MeshStandardMaterial()]);
+    mesh.geometry.addGroup(0, 6, 0);
+    mesh.castShadow = mesh.receiveShadow = true;
+    const before = new THREE.Object3D().id;
+    const result = f.capture({bundles: f.bundles, uniforms: false});
+    assert.equal(new THREE.Object3D().id, before + 1);
+    if (custom) assert.equal(result, null);
+    else assert.ok(result.objects.has(mesh));
+  }
+});
 test('ordinary byte-indexed assets select native capture and share native shadow ownership', t => {
   for (const shadows of [false, true]) {
     const f = rig(t); f.renderer.shadowMap = {enabled: shadows};

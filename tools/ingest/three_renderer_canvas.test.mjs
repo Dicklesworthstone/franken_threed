@@ -352,13 +352,47 @@ test('working-space edits retain the pinned output graph until its transform key
   assert.equal(f.main.counts.configure, 1); assert.equal(r._nodeCaptureBytes, 0);
 });
 
-test('unregistered output and unregistered or non-linear working spaces fail before native canvas allocation', async t => {
+for (const antialias of [false, true])
+test(`matching sRGB working and output values use a plain ${antialias ? 4 : 1}-sample canvas without a second transfer`, async t => {
+  registerOutputSpaces(t); T.ColorManagement.workingColorSpace = T.SRGBColorSpace;
+  const f = fixture(t, {antialias}), r = f.renderer;
+  r.outputColorSpace = T.SRGBColorSpace;
+  r.setClearColor(new T.Color(.25, .5, .75));
+  await r.init(); ordinaryCanvasDraw(f)(); await r.waitForGPU();
+  assert.equal(r.needsFrameBufferTarget, false);
+  const draws = f.device.snapshots.flat(); assert.equal(draws.length, 1);
+  assert.equal(draws[0].pipeline.fragment.targets[0].format, 'bgra8unorm');
+  assert.equal(draws[0].pipeline.multisample.count, antialias ? 4 : 1);
+  assert.doesNotMatch(draws[0].pipeline.fragment.module.code, /sRGBTransferOETF|sRGBTransferEOTF/);
+  assert.deepEqual(f.device.passes.find(pass => pass.draws.length).desc.colorAttachments[0].clearValue,
+    {r: .25, g: .5, b: .75, a: 1});
+  assert.equal(r._frameBufferTargets?.size ?? 0, 0);
+});
+
+test('tone mapping keeps the sRGB working tag on the floating-point source framebuffer', async t => {
+  registerOutputSpaces(t); T.ColorManagement.workingColorSpace = T.SRGBColorSpace;
+  const f = fixture(t, {antialias: true}), r = f.renderer;
+  r.outputColorSpace = T.SRGBColorSpace; r.toneMapping = T.ReinhardToneMapping; r.toneMappingExposure = .75;
+  await r.init(); f.quad.render(r); await r.waitForGPU();
+  const target = r._frameBufferTargets.get(f.mainTarget);
+  assert.equal(target.texture.colorSpace, T.SRGBColorSpace);
+  assert.equal(target.texture.type, T.HalfFloatType);
+  const [source, output] = f.device.snapshots.flat();
+  assert.equal(source.pipeline.fragment.targets[0].format, 'rgba16float');
+  const packet = outputPacket(output);
+  assert.equal(packet.transfer, false); assert.equal(packet.exposure, .75);
+});
+
+test('unregistered output and unsupported working spaces fail before native canvas allocation', async t => {
   registerOutputSpaces(t);
   const missing = fixture(t); missing.renderer.outputColorSpace = 'not-registered';
   await assert.rejects(missing.renderer.init(), /not registered/); assert.equal(missing.main.counts.configure, 0);
   const unknownWorking = fixture(t); T.ColorManagement.workingColorSpace = 'not-registered';
   await assert.rejects(unknownWorking.renderer.init(), /working color space is not registered/);
   assert.equal(unknownWorking.main.counts.configure, 0);
+  const encoded = fixture(t); T.ColorManagement.workingColorSpace = T.SRGBColorSpace;
+  await assert.rejects(encoded.renderer.init(), /requires a linear working color space/);
+  assert.equal(encoded.main.counts.configure, 0);
   const working = fixture(t); working.renderer.outputColorSpace = DisplayP3ColorSpace;
   T.ColorManagement.workingColorSpace = DisplayP3ColorSpace;
   await assert.rejects(working.renderer.init(), /requires a linear working color space/); assert.equal(working.main.counts.configure, 0);

@@ -5,8 +5,8 @@
  */
 import {hasThreeNodeProgram, hasThreeNativeMedia, hasThreeNativeTexture, hasThreeNativeMaterialExtension,
   threeNativeMaterialExtensionKey, hasThreeCustomProgramCacheKey, hasInactiveMapGetter, hasLitShaderGetter,
-  selectedThreeLightColorNode, canReuseThreeDrawContext, usesThreeSourceGeometryAndUniforms,
-  ThreeNodeProgramError} from './three_node_program.mjs';
+  selectedThreeLightColorNode, canReuseThreeDrawContext, usesThreeSourceGeometryAndUniforms, usesClusteredLighting,
+  sceneLightsNode, ThreeNodeProgramError} from './three_node_program.mjs';
 import {getThreeNativeShadowPass, withThreeShadowMaterial, captureThreeShadowMaterialState,
   withThreeNativeCapture, markThreeNativeDrawCaptured, withThreeNativeObjectHooks} from './three_node_shadows.mjs';
 import {inspectThreeLightingContext, inspectThreeNativeCamera, hasThreeHighPrecisionContext} from './three_node_passes.mjs';
@@ -122,7 +122,7 @@ const litMaterial = material => material?.isMaterial === true && dataProperty(ma
 // Fixed shadow preparation has its own caster traversal and upload history.
 // Admit ordinary source scenes before their first upload instead of capturing
 // only the camera-visible color list or migrating already GPU-visible bytes.
-function freshOrdinaryShadowScene(three, root, camera, renderer, activeObjects, preferFixedVisualPipeline = false) {
+function freshOrdinaryShadowScene(three, root, camera, renderer, activeObjects, maxNodes, preferFixedVisualPipeline) {
   // Inspect only source participants, never nested application annotations.
   // Accessors keep the existing route and its original observation count.
   const dataOnly = object => object !== null && typeof object === 'object' &&
@@ -142,6 +142,21 @@ function freshOrdinaryShadowScene(three, root, camera, renderer, activeObjects, 
   const containers = new Set([three.Scene, three.Group, three.Object3D, three.PerspectiveCamera, three.OrthographicCamera]
     .map(Source => Source.prototype));
   const history = fixedAttributeHistory.get(renderer), shadows = [];
+  // Repeated face slots and cloned meshes often share the same materials.
+  // Inspect only plain data here. Projection owns the actual group reads.
+  const checked = new Set();
+  function ordinaryMaterial(material) {
+    if (checked.has(material)) return true;
+    if (!dataOnly(material) || !materials.has(Object.getPrototypeOf(material)) ||
+        Object.entries(Object.getOwnPropertyDescriptors(material)).some(([key, property]) => key.endsWith('Node') && property.value != null) ||
+        ['map', 'alphaMap', 'aoMap', 'lightMap', 'bumpMap', 'normalMap', 'displacementMap', 'emissiveMap',
+          'specularMap', 'gradientMap', 'envMap', 'roughnessMap', 'metalnessMap'].some(key => dataProperty(material, key) != null) ||
+        material.allowOverride !== true || material.clippingPlanes !== null ||
+        ['onBeforeCompile', 'onBeforeRender', 'customProgramCacheKey']
+          .some(key => dataProperty(material, key) !== three.Material.prototype[key])) return false;
+    checked.add(material);
+    return true;
+  }
   for (const object of activeObjects) {
     if (!dataOnly(object) || !dataOnly(object.layers) || dataProperty(object.layers, 'test') !== three.Layers.prototype.test) return false;
     const source = Object.getPrototypeOf(object);
@@ -176,25 +191,45 @@ function freshOrdinaryShadowScene(three, root, camera, renderer, activeObjects, 
     const material = object.material;
     // Broader source families already choose their own native entrance. This
     // automatic path must not turn legacy shader/accessor cases into errors.
-    if (Array.isArray(material) || !dataOnly(material) || !materials.has(Object.getPrototypeOf(material)) ||
-        Object.entries(Object.getOwnPropertyDescriptors(material)).some(([key, property]) => key.endsWith('Node') && property.value != null) ||
-        ['map', 'alphaMap', 'aoMap', 'lightMap', 'bumpMap', 'normalMap', 'displacementMap', 'emissiveMap',
-          'specularMap', 'gradientMap', 'envMap', 'roughnessMap', 'metalnessMap'].some(key => dataProperty(material, key) != null) ||
-        material.allowOverride !== true || material.clippingPlanes !== null ||
-        ['onBeforeCompile', 'onBeforeRender', 'customProgramCacheKey']
-          .some(key => dataProperty(material, key) !== three.Material.prototype[key])) return false;
+    if (Array.isArray(material)) {
+      const groups = dataProperty(geometry, 'groups');
+      if (!Array.isArray(groups) || groups.length > maxNodes || material.length > maxNodes) return false;
+      // Projection snapshots the numbered slots, including unused ones.
+      for (let i = 0; i < material.length; i++) {
+        const slot = Object.getOwnPropertyDescriptor(material, i);
+        if (!slot) {
+          if (i in material) return false;
+          continue;
+        }
+        if (!Object.hasOwn(slot, 'value') || slot.value != null && !ordinaryMaterial(slot.value)) return false;
+      }
+      for (let i = 0; i < groups.length; i++) {
+        const group = dataProperty(groups, i), slot = dataProperty(group, 'materialIndex');
+        if (observableBounds(group) || !Number.isSafeInteger(slot) || slot < 0 || slot >= material.length) return false;
+      }
+    } else if (!ordinaryMaterial(material)) return false;
   }
   // A source scene can enable receivers, casters or lights after its first
   // render. Keep the same captured attribute owner even while no shadow can
   // contribute: choosing a legacy upload owner from that temporary state
   // would make later hooks or node materials lose GPU-stale attribute bytes.
-  // Share the existing source-class cache, and never construct its witness for
-  // a scene already excluded by the ordinary profile above.
   if (preferFixedVisualPipeline && shadows.length <= 1) return false;
   return shadows.every(({Source, shadow}) => {
-    const prototype = nativeShadowClass(Source, Source === three.DirectionalLight ? three.DirectionalLightShadow : three.SpotLightShadow).prototype;
-    return Object.getPrototypeOf(shadow) === prototype && ['updateMatrices', 'getViewportCount', 'getViewport', 'getFrameExtents']
-      .every(key => dataProperty(shadow, key) === prototype[key]);
+    const prototype = Object.getPrototypeOf(shadow);
+    let hooks = prototype;
+    if (Source === three.DirectionalLight && !three.DirectionalLightShadow) {
+      // r186's private DirectionalLightShadow inherits every hook directly.
+      // Constructing a probe light would consume three public IDs and UUIDs.
+      hooks = three.LightShadow.prototype;
+      if (!prototype || Object.getPrototypeOf(prototype) !== hooks ||
+          dataProperty(shadow, 'isDirectionalLightShadow') !== true ||
+          Object.getPrototypeOf(shadow.camera) !== three.OrthographicCamera.prototype) return false;
+    } else {
+      const exported = Source === three.DirectionalLight ? three.DirectionalLightShadow : three.SpotLightShadow;
+      if (prototype !== nativeShadowClass(Source, exported).prototype) return false;
+    }
+    return ['updateMatrices', 'getViewportCount', 'getViewport', 'getFrameExtents']
+      .every(key => dataProperty(shadow, key) === hooks[key]);
   });
 }
 
@@ -494,7 +529,9 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // including unlit companions and lighting-disabled passes. The source graph
   // decides each material's contributions; no fixed frame can drop a tail or
   // reinterpret a shadow's index in a partially filtered light list.
-  const nativeManyLightScene = !shadowPass && (projectedLights.size > fixedLightCapacity ||
+  // The cluster grid is also sampled by the debug overlay. Its compute
+  // must refresh after removing the last light, even below the fixed limit.
+  const nativeManyLightScene = !shadowPass && (usesClusteredLighting(lightManager) || projectedLights.size > fixedLightCapacity ||
     projectedLights.size > 8 && (!preferFixedVisualPipeline || extraLights.length || [...projectedLights].some(authoredLight)));
   // Disabled source lighting gives the native LightsNode an empty list.
   // Exclude the same lights from fixed snapshots and later scene traversal.
@@ -826,7 +863,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       nativeCompanionScene = typeof z === 'number' && Math.fround(z) === -1 &&
         !hookCandidates.some(object => sharesAttributes(object, fixedAttributeHistory));
     }
-    nativeCompanionScene ||= freshOrdinaryShadowScene(three, renderRoot, camera, renderer, activeObjects, preferFixedVisualPipeline);
+    nativeCompanionScene ||= freshOrdinaryShadowScene(three, renderRoot, camera, renderer, activeObjects, maxNodes, preferFixedVisualPipeline);
     let native = bundleSelections.some(selection => selection.warm && selection.entry.draws.length > 0), fixed = false;
     // The renderer's own sharp panorama draws before the room. It has no
     // authored node update that can change a companion. Keep this one draw
@@ -1213,7 +1250,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           object.isLine && material.isLineBasicMaterial && !material.isLineDashedMaterial ||
           object.isPoints && material.isPointsMaterial)) return;
       if (!inputContext) {
-        const lights = [...projectedLights], sourceLightsNode = lightManager.getNode(lightingRoot);
+        const lights = [...projectedLights], sourceLightsNode = sceneLightsNode(lightManager, lightingRoot);
         if (uniforms) lightManager.beginRender(lightingRoot);
         inputContext = {scene: lightingRoot, camera, lights, sourceLightsNode, sourceRenderContext,
           fixedFog: dataProperty(lightingRoot, 'fog'), compilation: !uniforms};
@@ -1626,7 +1663,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // its shared LightsNode/NodeFrame own light uniforms and update frequencies.
   context.lights = Object.freeze(lights);
   // r186 keys the render list by the rendered object, but compileAsync uses sceneRef.
-  const lighting = renderer.lighting, lightsNode = lighting?.getNode?.(lightingRoot) ?? null;
+  const lighting = renderer.lighting, lightsNode = sceneLightsNode(lighting, lightingRoot);
   if (lightsNode instanceof three.LightsNode) {
     context.sourceLightsNode = lightsNode;
     if (customLighting && lighting === lightManager) context.sceneLighting = lighting;
@@ -1637,6 +1674,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // Other captures retain the existing material-specific light admission.
   if (customRenderObject) context.lightsNode = lightsNode;
   const acceptedLights = lightingEnabled ? lights : NO_RESOURCES;
+  if (customRenderObject && lightingEnabled && !customLighting) context.projectedLights = acceptedLights;
   let liveLights;
   const captureLights = () => {
     const current = lightsNode.getLights();
@@ -2768,7 +2806,9 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (!scenes) highPrecisionSceneHistory.set(renderer, scenes = new WeakSet());
     scenes.add(renderRoot);
   }
-  if (nativeCompanionScene || nativeGeometryScene) {
+  // A native shadow pass owns the complete caster and receiver list. Removing
+  // its trigger (e.g. a spotlight map) must not reopen fixed attribute uploads.
+  if (nativeCompanionScene || nativeGeometryScene || nativeShadowScene) {
     let scenes = nativeSceneHistory.get(renderer);
     if (!scenes) nativeSceneHistory.set(renderer, scenes = new WeakSet());
     scenes.add(renderRoot);

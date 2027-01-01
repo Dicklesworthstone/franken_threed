@@ -687,7 +687,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
       removeEventListener: (...args) => state.source.removeEventListener?.(...args)});
     // Private owners over copy-on-write generations: nothing in this view
     // changes after capture. GPU storage views keep their live checks.
-    if (!selected.some(source => source.gpu)) declareImmutableGeometrySource(geometry);
+    if (!selected.some(source => source.gpu)) declareImmutableGeometrySource(geometry, generations);
     const view = {refs: 1, operations: null, state, key, selected, generations,
       bytes: [...generations].reduce((sum, generation) => sum + generation.array.byteLength, 0), geometry};
     viewsOf.set(geometry, view);

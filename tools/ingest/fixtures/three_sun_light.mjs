@@ -10,11 +10,12 @@ const aliases = new Map([
 const hook = registerHooks({resolve(specifier, context, next) {
   return next(context.parentURL?.startsWith(upstream.href) ? aliases.get(specifier) ?? specifier : specifier, context);
 }});
-let SunLight, SunLightNode;
+let SunLight, SunLightNode, SkyscraperGenerator, createSkyscraperMaterial;
 try {
-  [{SunLight}, {SunLightNode}] = await Promise.all([
+  [{SunLight}, {SunLightNode}, {SkyscraperGenerator, createSkyscraperMaterial}] = await Promise.all([
     import(new URL('examples/jsm/lights/SunLight.js', upstream)),
-    import(new URL('examples/jsm/lights/SunLightNode.js', upstream))
+    import(new URL('examples/jsm/lights/SunLightNode.js', upstream)),
+    import(new URL('examples/jsm/generators/city/SkyscraperGenerator.js', upstream))
   ]);
 } finally { hook.deregister(); }
-export {SunLight, SunLightNode};
+export {SunLight, SunLightNode, SkyscraperGenerator, createSkyscraperMaterial};

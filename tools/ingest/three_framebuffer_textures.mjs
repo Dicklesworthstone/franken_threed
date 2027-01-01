@@ -386,7 +386,7 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
       if (state.sampler) return sampler(state.sampler);
       return state.entry.view ??= borrowed.texture.createView({dimension: '2d', baseMipLevel: 0, mipLevelCount: state.entry.shape.mipLevelCount});
     },
-    encodeFramebufferCopy(token, encoder, source) {
+    encodeFramebufferCopy(token, encoder, source, layer = 0) {
       const state = validate(token), borrowed = active?.get(state.entry);
       if (!state.copy || !borrowed) fail('BORROW', 'Encode a captured framebuffer copy inside its submitted use');
       if (webgl) return encodeWebGLCopy(state, encoder, source, borrowed.texture);
@@ -394,7 +394,9 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
       if (!encoder || typeof encoder.copyTextureToTexture !== 'function' || source?.format !== entry.shape.format || source.sampleCount !== 1 ||
           r.x + r.z > source.width || r.y + r.w > source.height)
         fail('COPY', 'Framebuffer source must have the captured format, one resolved sample and the copied extent');
-      encoder.copyTextureToTexture({texture: source, origin: {x: r.x, y: r.y, z: 0}, mipLevel: 0},
+      if (!Number.isSafeInteger(layer) || layer < 0 || layer >= (source.depthOrArrayLayers ?? 1))
+        fail('COPY', 'Framebuffer copy layer is outside the source texture');
+      encoder.copyTextureToTexture({texture: source, origin: {x: r.x, y: r.y, z: layer}, mipLevel: 0},
         {texture: borrowed.texture, origin: {x: 0, y: 0, z: 0}, mipLevel: 0}, {width: r.z, height: r.w, depthOrArrayLayers: 1});
       if (state.generateMipmaps) borrowed.encodeMipmaps(encoder);
     },

@@ -873,7 +873,15 @@ export function createGpuRenderTarget(device, options = {}) {
         : current.depths[sampleCount === 4 && depthLayers > 1 ? layer : 0] ?? null;
       const depth = frameDepth ? frameDepthTexture(mipLevel, face) : current.depth;
       const colors = current.colors.map((_, index) => colorTexture(current, index, slots));
+      // ArrayCamera can use several layers of this same frame. The allocation,
+      // mip and history selection must stay inside the original target borrow.
+      const layerFrame = (level, choice) => index => {
+        if (!active) fail('BORROW', 'The attachment borrow has ended');
+        if (!Number.isSafeInteger(index) || index < 0 || index >= layers) fail('FACE', 'Camera layer is out of range');
+        return selectedFrame(current.frames.get(level)[index], choice, level, index);
+      };
       const handles = Object.freeze({colors: Object.freeze(current.colors.slice()),
+        ...(kind === 'frame' && array && depthArray ? {layerFrame: layerFrame(mipLevel, slots)} : {}),
         historyColors: Object.freeze(colorFormats.map((_, index) => current.historyColors.get(index) ?? null)), depth});
       // A renderer may acquire sampled inputs before its destination frame.
       // This capability stays inside the same synchronous native borrow. The
@@ -887,7 +895,8 @@ export function createGpuRenderTarget(device, options = {}) {
         if (bytes > maxBytes - allocated()) fail('BUDGET', 'Mip depth allocation exceeds maxBytes');
         const frame = selectedFrame(frameAt(mipLevel, bytes, face), choice, mipLevel, face);
         for (const index of colorFormats.keys()) current.mipsDirty.add(colorTexture(current, index, choice));
-        const frameHandles = Object.freeze({...handles, depth: frameDepthTexture(mipLevel, face)});
+        const frameHandles = Object.freeze({...handles, depth: frameDepthTexture(mipLevel, face),
+          ...(array && depthArray ? {layerFrame: layerFrame(mipLevel, choice)} : {})});
         const result = run(frame, colorTexture(current, 0, choice), frameHandles);
         if (result?.then) { Promise.resolve(result).catch(() => {}); fail('ASYNC_USE', 'A history frame cannot cross an await'); }
         live();

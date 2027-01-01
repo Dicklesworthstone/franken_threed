@@ -799,7 +799,11 @@ for (const [example, ...addons] of [
   ['postprocessing_fxaa', 'FXAANode'],
   ['postprocessing_smaa', 'SMAANode'],
   ['postprocessing_traa', 'TRAANode', 'TAAUtils'],
+  ['upscaling_taau', 'TAAUNode', 'TAAUtils', 'SharpenNode', 'GLTFLoader', 'DRACOLoader', 'RoomEnvironment', 'OrbitControls'],
+  ['upscaling_fsr1', 'FSR1Node', 'GLTFLoader', 'DRACOLoader', 'RoomEnvironment', 'OrbitControls'],
   ['postprocessing_ssgi', 'SSGINode', 'TRAANode', 'TAAUtils'],
+  ['vxgi_sponza', 'VXGINode', 'VXGIVolume', 'VXGIConeTracer', 'VXGISceneCollector', 'TRAANode', 'TAAUtils',
+    'GLTFLoader', 'SkyMesh', 'FirstPersonControls', 'WebGPU'],
   ['postprocessing_sss', 'SSSNode', 'TRAANode', 'GLTFLoader', 'DRACOLoader'],
   ['postprocessing_godrays', 'GodraysNode', 'BilateralBlurNode', 'depthAwareBlend'],
   ['postprocessing_retro', 'RetroPassNode', 'Bayer', 'CRT', 'Shape', 'GLTFLoader', 'HDRLoader'],
@@ -808,6 +812,14 @@ for (const [example, ...addons] of [
   ['postprocessing_ao', 'GTAONode', 'SSAONode', 'depthAwareBlur', 'RoundedBoxGeometry', 'TRAANode'],
   ['postprocessing_lensflare', 'LensflareNode', 'BloomNode', 'GaussianBlurNode', 'UltraHDRLoader'],
   ['lensflares', 'LensflareMesh', 'FlyControls'],
+  ['shadowmap_progressive', 'ProgressiveLightMapGPU', 'potpack.module', 'TransformControls', 'OrbitControls', 'GLTFLoader'],
+  ['shadowmap_array', 'TileShadowNode', 'TileShadowNodeHelper', 'OrbitControls'],
+  ['shadowmap_csm', 'CSMShadowNode', 'CSMHelper', 'CSMFrustum', 'OrbitControls'],
+  ['gaussian_splat', 'GaussianSplat', 'CountingSort', 'GaussianSplatUtils', 'SPLATLoader', 'SPZLoader',
+    'fflate.module', 'zstddec.module', 'OrbitControls'],
+  ['lights_clustered', 'ClusteredLighting', 'ClusteredLightsNode', 'FXAANode', 'WebGPU', 'OrbitControls'],
+  ['lights_dynamic', 'DynamicLighting', 'DynamicLightsNode', 'AmbientLightDataNode', 'DirectionalLightDataNode',
+    'PointLightDataNode', 'SpotLightDataNode', 'HemisphereLightDataNode', 'stats.module', 'OrbitControls'],
   ['postprocessing_motion_blur', 'MotionBlur', 'GLTFLoader', 'OrbitControls', 'SunLight', 'SunLightNode'],
   ['postprocessing_3dlut', 'Lut3DNode', 'LUTCubeLoader', 'LUT3dlLoader', 'LUTImageLoader'],
   ['postprocessing_pixel', 'PixelationPassNode', 'SunLight', 'SunLightNode'],
@@ -827,7 +839,13 @@ for (const [example, ...addons] of [
   ['display_stereo', 'StereoPassNode', 'AnaglyphPassNode', 'ParallaxBarrierPassNode', 'StereoCompositePassNode', 'CameraUtils', 'OrbitControls'],
   ['lightprobe', 'LightProbeGenerator', 'LightProbeHelperGPU', 'OrbitControls'],
   ['lightprobe_cubecamera', 'LightProbeGenerator', 'LightProbeHelperGPU', 'OrbitControls'],
+  ['generator_city', 'CityGenerator', 'SkyscraperGenerator', 'SidewalkGenerator', 'StreetlightGenerator',
+    'TrafficlightGenerator', 'TrashcanGenerator', 'BenchGenerator', 'HydrantGenerator', 'StreetTreeGenerator',
+    'CarGenerator', 'PersonGenerator', 'CityGeneratorUtils', 'InstancedMeshGenerator', 'LoftGeometry', 'BufferGeometryUtils'],
   ['lightprobes', 'LightProbeGrid', 'LightProbeGridHelper', 'LightProbeGridNode', 'LightProbeGridUtils', 'OrbitControls'],
+  ['lightprobes_complex', 'LightProbeGrid', 'LightProbeGridHelper', 'LightProbeGridNode', 'LightProbeGridUtils', 'OrbitControls'],
+  ['lightprobes_sponza', 'LightProbeGrid', 'LightProbeGridHelper', 'LightProbeGridNode', 'LightProbeGridUtils',
+    'GLTFLoader', 'SkyMesh', 'FirstPersonControls', 'SunLight', 'SunLightNode'],
   ['lights_rectarealight', 'RectAreaLightHelper', 'RectAreaLightTexturesLib', 'OrbitControls'],
   ['materials_envmaps_bpcem', 'RectAreaLightHelper', 'RectAreaLightTexturesLib', 'OrbitControls'],
   ['materials_envmaps_groundprojected', 'GroundedSkybox', 'HDRLoader', 'DRACOLoader', 'GLTFLoader', 'OrbitControls'],
@@ -855,6 +873,7 @@ for (const [example, ...addons] of [
   ['compute_rasterizer', 'TeapotGeometry', 'FirstPersonControls', 'WebGPU'],
   ['compute_texture_3d', 'Raymarching'],
   ['volume_cloud', 'ImprovedNoise', 'Raymarching'],
+  ['volume_fire', 'curlNoise', 'ImprovedNoise', 'GaussianBlurNode', 'BloomNode', 'DragControls', 'TeapotGeometry', 'WebGPU'],
   ['volume_perlin', 'ImprovedNoise', 'Raymarching'],
   ['postprocessing_outline', 'OutlineNode'],
   ['postprocessing_afterimage', 'AfterImageNode'],
@@ -863,6 +882,7 @@ for (const [example, ...addons] of [
   ['postprocessing_dof', 'DepthOfFieldNode', 'GaussianBlurNode'],
   ['postprocessing_dof_basic', 'boxBlur', 'FXAANode', 'tween.module', 'DRACOLoader', 'GLTFLoader', 'UltraHDRLoader'],
   ['postprocessing_transition', 'TransitionNode', 'tween.module'],
+  ['oit', 'OITPassNode', 'OrbitControls'],
   ['materials_alphahash', 'SSAAPassNode', 'RoomEnvironment'],
 ]) test(`Inspector accepts pinned ${addons[0]} in ${example} only with its shared Three instance and a closed renderer`, async () => {
   const file = path.resolve(upstreamBuild, '../examples/webgpu_' + example + '.html');
@@ -872,6 +892,64 @@ for (const [example, ...addons] of [
   const source = /<script type="module">([\s\S]*?)<\/script>/.exec(html)[1];
   const opaque = tail => analyzeModuleAst(source + '\n' + tail, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes;
   assert.equal(opaque(''), false);
+  if (example === 'gaussian_splat') {
+    const sort = 'splats.updateSort( renderer, camera )';
+    assert.ok(source.includes(sort));
+    for (const replacement of ['other.updateSort( renderer, camera )', 'splats[key]( renderer, camera )',
+      'splats.updateSort( renderer, foreign )',
+      'splats.updateSort( renderer, camera, arg )', 'plugin(' + sort + ')', '{ const splats = foreign; ' + sort + ' }'])
+      assert.equal(analyzeModuleAst(source.replace(sort, replacement), entry.id, {}, contract).routing_facts.has_opaque_gl_escapes, true, replacement);
+    for (const use of ['plugin(GaussianSplat)', 'GaussianSplat.prototype.updateSort = plugin', 'splats = foreign',
+      'plugin(splats)', 'plugin(splatRoot)', 'splatRoot[key] = plugin', 'plugin(scene)', 'plugin(renderer)',
+      'plugin(raycaster.intersectObject(splats, true))', 'raycaster.intersectObject(splats, true, results)'])
+      assert.equal(opaque(use), true, use);
+    const analyze = text => analyzeModuleAst(text, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes;
+    assert.equal(analyze(source.replace('if ( hit )', 'plugin(hit.object); if ( hit )')), true);
+    assert.equal(analyze(source.replace('mesh.updateWorldMatrix', 'plugin(mesh); mesh.updateWorldMatrix')), true);
+    assert.equal(analyze(source.replaceAll('splatRoot', 'root').replaceAll('splats', 'points')), false);
+  }
+  if (example === 'lights_clustered') {
+    for (const [original, replacement] of [
+      ['new ClusteredLighting()', 'new ClusteredLighting( foreign )'],
+      ['new ClusteredLighting()', 'new OtherLighting()'],
+      ['renderer.lighting = lighting;', 'plugin( renderer.lighting = lighting );'],
+      ['renderer.lighting = lighting;', '{ const lighting = foreign; renderer.lighting = lighting; }'],
+      ['lighting.getNode( scene )', 'lighting.getNode( foreign )'],
+      ['lightingNode.getClusterLightCount( debugZSliceNode )', 'plugin( lightingNode )'],
+      ['lightingNode.getClusterLightCount( debugZSliceNode )', 'lightingNode[ key ]( debugZSliceNode )'],
+    ]) {
+      assert.ok(source.includes(original));
+      assert.equal(analyzeModuleAst(source.replace(original, replacement), entry.id, {}, contract)
+        .routing_facts.has_opaque_gl_escapes, true, replacement);
+    }
+    for (const use of ['plugin(lighting)', 'plugin(renderer.lighting)', 'const alias = ClusteredLighting',
+      'ClusteredLighting.prototype.getNode = plugin', 'lighting.zSlices++', 'lighting.getNode(scene).updateBefore = plugin'])
+      assert.equal(opaque(use), true, use);
+  }
+  if (example === 'lights_dynamic') {
+    const assignment = 'renderer.lighting = new DynamicLighting();';
+    assert.ok(source.includes(assignment));
+    for (const use of [
+      'renderer.lighting = foreign;', 'renderer.lighting = new Other();', 'renderer.lighting = new DynamicLighting(options);',
+      'renderer[key] = new DynamicLighting();', 'renderer.lighting ||= new DynamicLighting();',
+      'plugin(renderer.lighting = new DynamicLighting());',
+      '{ const DynamicLighting = foreign; renderer.lighting = new DynamicLighting(); }',
+    ]) assert.equal(analyzeModuleAst(source.replace(assignment, use), entry.id, {}, contract)
+      .routing_facts.has_opaque_gl_escapes, true, use);
+    for (const use of ['plugin(renderer.lighting)', 'const manager = DynamicLighting', 'plugin(new DynamicLighting())',
+      'DynamicLighting.prototype.getNode = plugin', 'plugin(renderer)', 'plugin(renderer.domElement)'])
+      assert.equal(opaque(use), true, use);
+  }
+  if (example === 'shadowmap_progressive') {
+    for (const use of [
+      'plugin(progressiveSurfacemap)', 'plugin(progressiveSurfacemap.renderer)', 'export {progressiveSurfacemap}',
+      'ProgressiveLightMap.prototype.update = plugin', 'const Factory = ProgressiveLightMap',
+      'plugin(new ProgressiveLightMap(foreign, 32))', 'plugin(new TransformControls(camera, host))',
+      'progressiveSurfacemap.update = plugin', 'progressiveSurfacemap = plugin', 'progressiveSurfacemap[key]()',
+      'plugin(control.getHelper())', 'plugin(control2.attach(object))', 'control.attach = plugin',
+      'control.addEventListener("dragging-changed", e => plugin(e.target))', 'plugin(scene)'
+    ]) assert.equal(opaque(use), true, use);
+  }
   if (example === 'camera_logarithmicdepthbuffer') {
     const renamed = source.replaceAll('initView', 'buildView').replaceAll('objects.', 'panes.').replace('const objects =', 'const panes =');
     assert.equal(analyzeModuleAst(renamed, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes, false);
@@ -941,6 +1019,58 @@ for (const [example, ...addons] of [
       ['new FlyControls(', 'new Plugin('],
     ]) assert.equal(escapes(source.replace(before, after)), true, after);
   }
+  if (example === 'generator_city') {
+    const escapes = code => analyzeModuleAst(code, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes;
+    assert.equal(escapes(source.replaceAll('GRID_PROBES', 'dimensions')), false);
+    for (const [before, after] of [
+      ['count: GRID_PROBES.x', 'count: other.x'],
+      ['count: GRID_PROBES.x', 'count: GRID_PROBES[key]'],
+      ['new THREE.Vector3( 10, 7, 8 )', 'new Foreign.Vector3( 10, 7, 8 )'],
+      ['pass( scene, camera )', 'plugin( scene, camera )'],
+      ['pass( scene, camera )', 'pass( scene, camera, foreign )'],
+      ['scenePass.getTextureNode()', 'plugin( scenePass )'],
+      ['new THREE.Matrix4().lookAt', 'plugin.lookAt'],
+      ['probesHelper === undefined', 'probesHelper === foreign'],
+      ['scene.environment =', 'scene[key] ='],
+    ]) {
+      assert.ok(source.includes(before));
+      assert.equal(escapes(source.replace(before, after)), true, after);
+    }
+  }
+  if (example === 'lightprobes_sponza') {
+    const escapes = text => analyzeModuleAst(text, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes;
+    assert.equal(escapes(source.replaceAll(/\bsetShadowsEnabled\b/g, 'toggle').replaceAll(/\bprobes\b/g, 'volume')), false);
+    for (const tail of ['plugin(probes)', 'probesHelper = other', 'probes = other', 'plugin(setShadowsEnabled)',
+      'setShadowsEnabled(unknown)', 'params.shadows = foreign', 'plugin(scene)', 'probes.bake = other'])
+      assert.equal(opaque(tail), true, tail);
+    for (const [before, after] of [
+      ['start: bakeIndex', '...options'], ['pass: bakePass', 'pass: getPass()'],
+      ['probes.bake( renderer', 'const result = probes.bake( renderer'],
+      ['new LightProbeGridHelper( probes, value )', 'new LightProbeGridHelper( other, value )'],
+      ['new LightProbeGridHelper( probes, value )', 'new LightProbeGridHelper( probes, LightProbeGrid )'],
+      [".name( 'Shadows' )", ".setValue( plugin )"],
+      ['setShadowsEnabled( value )', 'setShadowsEnabled( other )'],
+      ['renderer.shadowMap.enabled = enabled', 'enabled = unknown; renderer.shadowMap.enabled = enabled'],
+    ]) {
+      assert.ok(source.includes(before));
+      assert.equal(escapes(source.replace(before, after)), true, after);
+    }
+  }
+  if (example === 'lightprobes_complex') {
+    for (const use of ['plugin(probesRight)', 'plugin(probesHelperLeft)', 'probesLeft = other',
+      'probesHelperRight.probes = probesLeft', 'probesRight.falloff = plugin()', 'scene.add = plugin'])
+      assert.equal(opaque(use), true, use);
+    for (const [before, after] of [
+      ['await probesRight.bake', 'probesRight.bake'],
+      ['probesRight.bake( renderer, scene,', 'probesRight.bake( renderer, other,'],
+      ['probesLeft.bake( renderer, scene,', 'probesLeft.bake( other, scene,'],
+      ['new LightProbeGrid( 7.8,', 'new LightProbeGrid( probesRight,'],
+      ['new LightProbeGridHelper( probesRight )', 'new LightProbeGridHelper( probesLeft )'],
+    ]) {
+      assert.ok(source.includes(before));
+      assert.equal(analyzeModuleAst(source.replace(before, after), entry.id, {}, contract).routing_facts.has_opaque_gl_escapes, true, after);
+    }
+  }
   if (example === 'lightprobes') {
     const bake = 'await probes.bake( renderer, scene, { cubemapSize: 32, near: 0.05, far: 20 } )';
     const escapes = text => analyzeModuleAst(text, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes;
@@ -1007,9 +1137,16 @@ for (const [example, ...addons] of [
   }
   if (example === 'lights_physical') {
     const toggle = "gui.add( params, 'shadows' );";
+    const listener = "gui.add(params, 'shadows').onChange(value => { bulbLight.castShadow = value; })";
     assert.ok(source.includes(toggle));
+    assert.equal(analyzeModuleAst(source.replace(toggle, listener + ';'), entry.id, {}, contract)
+      .routing_facts.has_opaque_gl_escapes, false);
     for (const use of [
       '', "gui.add(params, 'shadows', [true, false]);", "gui.addColor(params, 'shadows');",
+      'const editor = ' + listener + ';', listener + '.setValue(plugin);', listener + ';' + toggle,
+      "gui.add(params, 'shadows').onChange(plugin);", "gui.add(params, 'shadows').setValue(plugin);",
+      "gui.add(params, 'shadows').onChange(function() { plugin(this) });",
+      "gui.add(params, 'shadows').onChange(() => { params.shadows = plugin; });",
       'const editor = ' + toggle, toggle + toggle, 'plugin(params); ' + toggle,
       'params.shadows = false; ' + toggle, 'params[key] = plugin; ' + toggle,
       '({enabled: params.shadows} = other); ' + toggle, 'const alias = params; ' + toggle,
@@ -1309,6 +1446,11 @@ test("Inspector compute admission requires pinned addons, the shared renderer an
   const opaque = tail => analyzeModuleAst(source + '\n' + tail, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes;
   assert.equal(opaque(''), false);
   const folder = "const group = renderer.inspector.createParameters('A').addFolder('B'); const nested = group.addFolder('C');";
+  assert.equal(opaque('renderer.computeAsync(startup);'), false);
+  for (const use of ['renderer.computeAsync = plugin', 'plugin(renderer.computeAsync)', 'await renderer.computeAsync(startup)',
+    'renderer.computeAsync(startup).then(plugin)', 'renderer.computeAsync?.(startup)', 'renderer.computeAsync(...args)',
+    'renderer["computeAsync"](startup)', 'renderer.computeAsync(startup, dispatchSize)'])
+    assert.equal(opaque(use), true, use);
   assert.equal(opaque(folder + "nested.addColor(params, 'color').onChange(update);"), false);
   const display = 'nested.paramList.domElement.style.display';
   assert.equal(opaque(folder + display + " = 'none'; " + display + " = '';"), false);

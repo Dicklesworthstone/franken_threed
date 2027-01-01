@@ -1902,6 +1902,22 @@ test('a capture after unfinished captures exhausted the byte budget fails with a
   f.renderer._nodeCaptureBytes = 0;
 });
 
+test('pending captures honor a larger explicit scene geometry budget and release only their own bytes', async t => {
+  const maxGeometryBytes = 128 * 1024 * 1024;
+  const f = await gpuFixture(t, {classOptions: {scene: {maxGeometryBytes}}});
+  f.group.add(new T.Mesh(new T.PlaneGeometry(), new T.MeshBasicNodeMaterial()));
+  const held = 70 * 1024 * 1024;
+  f.renderer._nodeCaptureBytes = held;
+  f.renderer.render(f.scene, f.camera);
+  assert.ok(f.renderer._nodeCaptureBytes > held);
+  await f.renderer.waitForGPU();
+  assert.equal(f.renderer._nodeCaptureBytes, held);
+  assert.equal(gpuDraws(f.device).length, 1);
+  f.renderer._nodeCaptureBytes = maxGeometryBytes + 1;
+  assert.throws(() => f.renderer.render(f.scene, f.camera), /Unfinished native captures already hold/);
+  f.renderer._nodeCaptureBytes = 0;
+});
+
 test('a residency that needs the geometry budget displaces retained draws of other cameras', async t => {
   const native = () => { const material = new T.MeshBasicNodeMaterial(); material.colorNode = T.TSL.color(0xffffff); return material; };
   const aim = x => { const camera = new T.PerspectiveCamera(50, 1, .1, 100); camera.position.set(x, 0, 5); camera.lookAt(x, 0, 0); return camera; };

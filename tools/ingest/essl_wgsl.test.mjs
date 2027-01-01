@@ -247,7 +247,7 @@ test('predefined version state cannot be overwritten by shader or compiler defin
 
 test('clip depth remaps GL [-w,w] to WebGPU [0,w]; gl_FragCoord is GL bottom-left; dFdy keeps GL sign', () => {
   const r = program(minimalVS, F('color = vec4(gl_FragCoord.xy, dFdy(gl_FragCoord.y), 1.0);'));
-  assert.match(r.vertex, /out\.f3d_position = vec4<f32>\(f3d_Position\.xy, \(f3d_Position\.z \+ f3d_Position\.w\) \* 0\.5, f3d_Position\.w\);/);
+  assert.match(r.vertex, /out\.f3d_position = vec4<f32>\(f3d_Position\.xy, dot\(f3d_Position\.zw, vec2<f32>\(0\.5\)\), f3d_Position\.w\);/);
   assert.match(r.fragment, /f3d_u\.f3d_target\.y - input\.f3d_frag_position\.y/);
   assert.match(r.fragment, /\(-dpdy\(/);
   assert.equal(typeof r.reflection.targetOffset, 'number');

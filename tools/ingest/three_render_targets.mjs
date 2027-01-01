@@ -194,8 +194,8 @@ function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount
     fail('UNSUPPORTED', 'Targets require supported R/RG/RGBA or packed RGB11F storage, with no internal format override');
   if (typeof texture.generateMipmaps !== 'boolean') fail('UNSUPPORTED', 'generateMipmaps must be boolean');
   // The source framebuffer carries the application's working-space tag.
-  // Registered linear primaries change shader color math, not attachment
-  // storage: WebGPUTextureUtils.getFormat selects by transfer, not by gamut.
+  // WebGPUTextureUtils.getFormat uses the transfer to choose an RGBA8
+  // view. The floating-point postprocessing target always uses float storage.
   const linear = texture.colorSpace === three.NoColorSpace || texture.colorSpace === three.LinearSRGBColorSpace ||
     three.LinearTransfer !== undefined && three.ColorManagement?.spaces?.[texture.colorSpace] !== undefined &&
       three.ColorManagement.getTransfer(texture.colorSpace) === three.LinearTransfer;
@@ -205,7 +205,8 @@ function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount
   else if (texture.format === three.RGBAFormat && texture.type === three.UnsignedByteType &&
       (linear || texture.colorSpace === three.SRGBColorSpace))
     format = linear ? 'rgba8unorm' : 'rgba8unorm-srgb';
-  else if (floatFormat && linear) format = floatFormat;
+  else if (floatFormat && (linear || target.isPostProcessingRenderTarget === true &&
+      texture.format === three.RGBAFormat && texture.colorSpace === three.SRGBColorSpace)) format = floatFormat;
   else if (integerFormat && texture.colorSpace === three.NoColorSpace && texture.normalized !== true) format = integerFormat;
   else fail('UNSUPPORTED', 'Target color must be RGBA8, linear R8/RGB11F, linear R/RG/RGBA16F/32F or unnormalized R/RG/RGBA32 integer storage with NoColorSpace');
   if (float32 && sampleCount === 4) fail('UNSUPPORTED', 'Float32 targets currently require single-sample storage');
@@ -755,7 +756,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     // follows framebuffer setup. The facade captures per-render generation
     // flags separately so editing a flag cannot replace rendered contents.
     if (capturedMips && !flipY && shape.colors.some(color => color.mipLevelCount > 1))
-      shape.key += `/mipVersions/${shape.colors.map(color => color.sourceVersion).join(',')}`;
+      includeMipVersions(shape);
     if (nativePasses.has(target)) shape.key = shape.colors.map(color => color.historyKey).join('|');
     return shape;
   }
@@ -1032,7 +1033,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
   // The classic WebGL renderer instead always resolves its render() colors.
   function captureResolvePolicy(entry, {mipLevel = 0, face = 0} = {}) {
     assertCurrent(entry); inspectThreeRenderTargetMip(entry.shape, mipLevel, face);
-    updateSourceTextures(entry);
+    updateSourceTextures(entry, mipLevel);
     if (flipY || entry.shape.sampleCount === 1) return true;
     const key = `${face}/${mipLevel}`;
     if (!entry.resolvePolicies.has(key)) entry.resolvePolicies.set(key, entry.target.resolveColorBuffer === true);
@@ -1045,8 +1046,16 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     if (shape.cube) return !shape.webglCube && shape.colors.length === 1 &&
       (!shape.depthArray || shape.depthTexture?.isCubeDepthTexture === true) &&
       shape.mipLevelCount === 1 && !shape.authoredMipLevelCount;
-    return !shape.volume && !shape.array && shape.colors.every(color =>
-      !color.generateMipmaps && !color.authoredMipLevelCount && color.mipLevelCount === 1);
+    return !shape.volume && !shape.array && shape.colors.every(color => !color.authoredMipLevelCount);
+  }
+  function includeMipVersions(shape) {
+    shape.key = shape.colors.map(color => color.key).join('|') +
+      `/mipVersions/${shape.colors.map(color => color.sourceVersion).join(',')}`;
+  }
+  // r186 Info estimates the public cube or generated mip chain independently
+  // of the physical WebGPU layers, level sizes and sample count.
+  function sourceColorBytes(shape, color) {
+    return shape.cube || color.generateMipmaps ? undefined : color.baseColorBytes;
   }
   // Before the first render each preloaded attachment has an independent
   // source lifetime. Replacing the MRT allocation must not release siblings.
@@ -1061,7 +1070,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     preloads.set(texture, release);
     texture.addEventListener('dispose', release);
   }
-  function updateSourceTextures(entry) {
+  function updateSourceTextures(entry, mipLevel = 0) {
     if (!info) return;
     const {shape, target, sourceTextures} = entry;
     if (flipY) {
@@ -1082,21 +1091,33 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     }
     if (sourceTextures?.missing && sourceTextures.memoryMap === info.memoryMap) {
       for (const color of shape.colors)
-        if (!info.memoryMap.has(color.texture)) info.createTexture(color.texture, color.baseColorBytes);
+        if (!info.memoryMap.has(color.texture)) info.createTexture(color.texture, sourceColorBytes(shape, color));
       sourceTextures.missing = false;
     }
-    if (sourceTextures?.samples === shape.sourceSamples) return;
+    const sameSamples = sourceTextures?.samples === shape.sourceSamples;
+    let depthMips = sourceTextures?.depthMips;
+    if (sameSamples && !depthMips) return;
     if (preserved.has(entry) || entry.historyGroup || nativePasses.has(target) ||
         !tracksSourceImages(shape)) return;
     const {width, height, colors} = shape;
     // The original owner alone initializes and charges a shared depth image.
-    let depth = shape.sharedDepth ? null : sourceTextures?.depth ?? shape.depthTexture;
+    let depth = shape.sharedDepth ? null : depthMips ? depthMips.get(mipLevel) : sourceTextures?.depth ?? shape.depthTexture;
     if (!depth && !shape.sharedDepth && shape.depthAttachment) {
       depth = new three.DepthTexture();
       depth.format = target.stencilBuffer ? three.DepthStencilFormat : three.DepthFormat;
       depth.type = target.stencilBuffer ? three.UnsignedInt248Type : three.UnsignedIntType;
       depth.renderTarget = target;
+      if (shape.mipLevelCount > 1) {
+        // Textures.updateRenderTarget owns an implicit depth image per level,
+        // charges each to Info, and disposes only the active one.
+        depthMips ??= new Map();
+        depthMips.set(mipLevel, depth);
+        Object.assign(depth.image, {width: width >> mipLevel, height: height >> mipLevel, depth: 1});
+        if (sourceTextures) info.createTexture(depth);
+      }
     }
+    if (sourceTextures && depthMips) sourceTextures.depth = depth;
+    if (sameSamples) return;
     if (depth) {
       // A CubeDepthTexture uses six GPU layers, but r186 initializes the
       // public image array's own size independently of its six face records.
@@ -1104,7 +1125,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
         target.multiview === true || depth.image.depth > 1);
       if (!sourceTextures) {
         depth.needsUpdate = true;
-        Object.assign(depth.image, {width, height, depth: depth.isArrayTexture ? shape.layers : 1});
+        if (!depthMips) Object.assign(depth.image, {width, height, depth: depth.isArrayTexture ? shape.layers : 1});
       }
       // The first sample count and every subsequent change invalidate depth.
       depth.needsUpdate = true;
@@ -1114,12 +1135,13 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       color.sourceVersion = color.texture.version;
     }
     shape.sourceVersion = colors[0].sourceVersion;
-    // CubeCamera initializes the color once for all six faces. Accept the
-    // version published above without replacing this same image on face 1.
-    if (shape.cube) {
+    // Further faces and mip levels use the same image. Accept the version
+    // published above without replacing it on the next bind.
+    if (shape.cube || colors.some(color => color.mipLevelCount > 1)) {
       const previousKey = shape.key;
-      shape.key = colors[0].key = `${shape.historyKey}/${shape.sourceVersion}`;
-      // setSize() may have left earlier faces queued against private storage.
+      if (shape.cube) shape.key = colors[0].key = `${shape.historyKey}/${shape.sourceVersion}`;
+      else includeMipVersions(shape);
+      // setSize() may have left earlier renders queued against private storage.
       // Advance only their expected public descriptor for this owned bump.
       for (const prior of preserved) if (prior.target === target && prior.sourceShape.key === previousKey &&
           sameColors(prior.sourceShape, shape) && prior.sourceShape.depthTexture === shape.depthTexture)
@@ -1137,12 +1159,10 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       }
       info.createTexture(texture, size);
     }
-    if (depth) adopt(depth, depth.isCubeTexture ? undefined : width * height * (depth.type === three.UnsignedShortType ? 2 : 4));
-    // r186 Info estimates the public cube texture (including its face-array
-    // dimensions), independently of the six physical WebGPU layers.
-    for (const color of colors) adopt(color.texture, shape.cube ? undefined : color.baseColorBytes);
+    if (depth) adopt(depth, depth.isCubeTexture || depthMips ? undefined : width * height * (depth.type === three.UnsignedShortType ? 2 : 4));
+    for (const color of colors) adopt(color.texture, sourceColorBytes(shape, color));
     info.memory.renderTargets++;
-    entry.sourceTextures = {memoryMap, depth, samples: shape.sourceSamples};
+    entry.sourceTextures = {memoryMap, depth, depthMips, samples: shape.sourceSamples};
   }
   function forgetSourceTextures(entry) {
     if (entry.webglImages) {
@@ -1793,6 +1813,10 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
   }
   return {
     capture, ensure, assertCurrent, bindingsFor, retainGeneration, registerNativePass, captureResolvePolicy, updateSourceTextures,
+    replacesPreservedTarget(entry) {
+      for (const previous of preserved) if (previous.target === entry.target && previous !== entry) return true;
+      return false;
+    },
     registerCanvasTarget(target) {
       if (!flipY && requestedBytes === undefined) canvasTargets.add(target);
     },
@@ -2002,7 +2026,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
         const textures = new Map(sources.map(source => [source.texture, source.depth ? nativeDepth : nativeColors[source.colorIndex]]));
         if (entry.sourceTextures?.missing && entry.sourceTextures.memoryMap === info.memoryMap) {
           for (const source of sources) if (!source.depth && !info.memoryMap.has(source.texture))
-            info.createTexture(source.texture, entry.shape.colors[source.colorIndex].baseColorBytes);
+            info.createTexture(source.texture, sourceColorBytes(entry.shape, entry.shape.colors[source.colorIndex]));
         } else if (!flipY && info?._trackTexture && !entry.sourceTextures && !preserved.has(entry) && !nativePasses.has(entry.target))
           for (const texture of textures.keys()) preloadImage(texture);
         const result = callback(textures); assertCurrent(entry); return result;
@@ -2134,16 +2158,19 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
           try {
             // Native source descriptors can retain unresolved MSAA colors;
             // WebGL clear() also leaves the last resolved colors intact.
-            if (!resolveColor) {
-              const {resolveTarget, resolveTargets, ...unresolved} = frame;
-              frame = unresolved;
-            }
+            const attachments = views => {
+              if (resolveColor) return views;
+              const {resolveTarget, resolveTargets, ...unresolved} = views;
+              return unresolved;
+            };
+            frame = attachments(frame);
             // Source targets can own a depth texture solely for history copies.
             // Allocate and sample it normally, but a color render must neither
             // attach nor clear/write it when depthBuffer is disabled.
             const {depthView, ...colorFrame} = frame;
             const result = callback(entry.shape.depthAttachment ? frame : colorFrame, texture,
-              entry.shape.depthAttachment ? handles.depth : null);
+              entry.shape.depthAttachment ? handles.depth : null,
+              entry.shape.depthAttachment && handles.layerFrame ? index => attachments(handles.layerFrame(index)) : null);
             assertCurrent(entry); return result;
           }
           finally { if (group) group.frame = null; }

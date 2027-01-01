@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {pathToFileURL} from 'node:url';
 import path from 'node:path';
-import {createGpuBufferGeometry,createGpuResidencyAccount,bufferGeometrySnapshot,createGpuInstanceAttributes,instanceAttributesSnapshot,createGpuProgramGeometry,programGeometrySnapshot} from './gpu_buffer_geometry.mjs';
+import {createGpuBufferGeometry,createGpuResidencyAccount,bufferGeometrySnapshot,createGpuInstanceAttributes,instanceAttributesSnapshot,createGpuProgramGeometry,programGeometrySnapshot,declareImmutableGeometrySource,replaceImmutableProgramGeometry} from './gpu_buffer_geometry.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {createWebGLInstanceHistory} from './webgl_instance_history.mjs';
 const root = process.env.F3D_THREE_ROOT ?? path.resolve('upstream/three.js');
@@ -193,8 +193,159 @@ function nativeAttributeOracle(){
   const utils=new WebGPUAttributeUtils(backend);
   backend.createAttribute=attribute=>utils.createAttribute(attribute,32|8);
   backend.updateAttribute=attribute=>utils.updateAttribute(attribute);
-  return {source:new Attributes(backend,{createAttribute(){}}),backend};
+  return {source:new Attributes(backend,{createAttribute(){}}),backend,utils};
 }
+test('immutable WebGPU programs keep r186 normalized vertex formats, padding and replacement bytes',t=>{
+  const d=geometryDevice(),{source,backend,utils}=nativeAttributeOracle();
+  const rows=[[Int16Array,3],[Uint16Array,2],[Int8Array,2],[Uint8Array,3],[Int16Array,4],[Uint8Array,4]];
+  const program=rows.map(([,components],location)=>({name:location?'input'+location:'position',location,components,locations:1,scalar:'float'}));
+  function capture(seed){
+    const g=declareImmutableGeometrySource(new BufferGeometry());
+    rows.forEach(([Type,size],i)=>{
+      const array=new Type(3*size+1).subarray(1);
+      array.set([-32768,32767,-128,127,255,seed]);
+      g.setAttribute(program[i].name,new BufferAttribute(array,size,true));
+    });
+    return g;
+  }
+  const initial=capture(17),next=capture(39);
+  const gpu=createGpuProgramGeometry(d,initial,program,{attributeTypes:'webgpu',sceneOwnedBuffers:true});
+  t.after(()=>gpu.dispose());
+  const compare=g=>{
+    const attributes=program.map(({name})=>g.attributes[name].clone());
+    for(const a of attributes)source.update(a,AttributeType.VERTEX);
+    const shape=programGeometrySnapshot(gpu,d);
+    assert.deepEqual(shape.layouts,utils.createShaderVertexBuffers({getAttributes:()=>attributes}));
+    attributes.forEach((a,i)=>same(shape.vertexBuffers[i],backend.get(a).buffer));
+    const bytes=attributes.reduce((n,a)=>n+backend.get(a).buffer.size,0);
+    assert.equal(gpu.bufferBytes,bytes);
+    assert.equal(gpu.shadowBytes,bytes);
+  };
+  compare(initial);
+  assert.equal(replaceImmutableProgramGeometry(gpu,d,next),true);
+  compare(next);
+  assert.equal(initial.attributes.position.array[5],17);
+});
+for(const count of [36,12288])for(const Type of [Uint8Array,Uint16Array,Uint32Array])
+test(`private depth and color draws share immutable ${Type.name} indices until a replacement, count=${count}`,t=>{
+  const d=geometryDevice(),indices=new Type(count).fill(1);
+  indices[1]=Type===Uint16Array?65535:Type===Uint8Array?255:2;
+  const capture=a=>declareImmutableGeometrySource(geometry().setIndex(new BufferAttribute(a,1)));
+  const create=(topology='triangles')=>{
+    const gpu=createGpuProgramGeometry(d,capture(indices),[{name:'position',location:0,locations:1,components:3,scalar:'float'}],
+      {attributeTypes:'webgpu',topology,sceneOwnedBuffers:true,account:createGpuResidencyAccount()});
+    t.after(()=>gpu.dispose());
+    return gpu;
+  };
+  const depth=create(),color=create(),draw=gpu=>programGeometrySnapshot(gpu,d);
+  const first=draw(depth),original=first.indexBuffer;
+  assert.equal(first.indexFormat,'uint32');
+  assert.ok(draw(color).indexBuffer===original);
+  assert.equal(d.writes.filter(w=>w.buffer===original).length,1);
+  assert.equal(first.readIndex(1),Type===Uint16Array?0xffffffff:indices[1]);
+  if(Type===Uint16Array){
+    const lines=draw(create('lines'));
+    assert.ok(lines.indexBuffer!==original);
+    assert.equal(lines.indexFormat,'uint16');
+    assert.equal(lines.readIndex(1),65535);
+  }
+  const next=indices.slice();next[0]=2;
+  assert.ok(replaceImmutableProgramGeometry(color,d,capture(next)));
+  const changed=draw(color);
+  assert.ok(changed.indexBuffer!==original);
+  assert.equal(changed.readIndex(0),2);
+  assert.equal(new Uint32Array(changed.indexBuffer.data)[0],2);
+  assert.equal(first.readIndex(0),1);
+  assert.equal(new Uint32Array(original.data)[0],1);
+  depth.dispose();
+  assert.equal(original.destroyed,true);
+  assert.equal(changed.indexBuffer.destroyed,false);
+});
+test('private skin index streams share only the same integer conversion',t=>{
+  const d=geometryDevice(),joints=new Uint32Array([2,3,4,5,6,7,8,9,0,1,0,0]);
+  const capture=array=>declareImmutableGeometrySource(new BufferGeometry().setAttribute('skinIndex',new BufferAttribute(array,4)));
+  const create=scalar=>{
+    const program=[{name:'skinIndex',location:0,components:4,locations:1,scalar}];
+    const gpu=createGpuProgramGeometry(d,capture(joints),program,
+      {attributeTypes:'webgpu',sceneOwnedBuffers:true,account:createGpuResidencyAccount()});
+    t.after(()=>gpu.dispose());
+    return gpu;
+  };
+  const a=create('uint'),b=create('uint'),original=a.vertexBuffer;
+  assert.equal(b.vertexBuffer,original);
+  assert.equal(d.writes.length,1);
+  assert.notEqual(create('int').vertexBuffer,original);
+  const asFloat=create('float').vertexBuffer;
+  assert.notEqual(asFloat,original);
+  assert.equal(new Float32Array(asFloat.data)[0],2);
+  const next=joints.slice();next[0]=8;
+  assert.ok(replaceImmutableProgramGeometry(b,d,capture(next)));
+  assert.equal(new Uint32Array(b.vertexBuffer.data)[0],8);
+  assert.equal(new Uint32Array(original.data)[0],2);
+});
+function sceneVertex(t,device,array,{account=createGpuResidencyAccount(),location=0,normalized=array instanceof Int16Array,maxBytes}={}){
+  const capture=a=>declareImmutableGeometrySource(new BufferGeometry().setAttribute('position',new BufferAttribute(a,3,normalized)));
+  const program=[{name:'position',location,components:3,locations:1,scalar:'float'}];
+  const gpu=createGpuProgramGeometry(device,capture(array),program,{attributeTypes:'webgpu',sceneOwnedBuffers:true,account,maxBytes});
+  t.after(()=>gpu.dispose());
+  return {gpu,account,replace:a=>replaceImmutableProgramGeometry(gpu,device,capture(a))};
+}
+for(const count of [24,8192])for(const Type of [Float32Array,Int16Array])
+test(`private scene compilations share one ${Type.name} vertex upload until a generation changes, count=${count}`,t=>{
+  const d=geometryDevice(),a=new Type(3*count).fill(7),next=a.slice();
+  const first=sceneVertex(t,d,a),other=sceneVertex(t,d,a,{location:2}),last=sceneVertex(t,d,a);
+  const original=first.gpu.vertexBuffer;
+  assert.equal(d.buffers.length,1);
+  assert.equal(d.writes.length,1);
+  assert.ok(other.gpu.vertexBuffer===original&&last.gpu.vertexBuffer===original);
+  assert.equal(other.gpu.diagnostics.allocations,0);
+  assert.equal(other.account.bytes,original.size);
+  assert.throws(()=>sceneVertex(t,d,a,{maxBytes:original.size-1}),{code:'GEOMETRY_GPU_LIMIT'});
+  assert.ok(sceneVertex(t,geometryDevice(),a).gpu.vertexBuffer!==original);
+  if(Type===Int16Array)assert.ok(sceneVertex(t,d,a,{normalized:false}).gpu.vertexBuffer!==original);
+  first.gpu.dispose();
+  assert.equal(first.account.bytes,0);
+  assert.equal(original.destroyed,false);
+  next[0]=31;next[1]=0;
+  assert.ok(other.replace(next));
+  assert.ok(other.gpu.vertexBuffer!==original);
+  assert.equal(other.gpu.diagnostics.allocations,1);
+  assert.deepEqual([...new Type(other.gpu.vertexBuffer.data,0,3)],[31,0,7]);
+  assert.deepEqual([...new Type(original.data,0,3)],[7,7,7]);
+  last.gpu.dispose();
+  assert.equal(original.destroyed,true);
+  assert.equal(other.gpu.vertexBuffer.destroyed,false);
+  assert.ok(sceneVertex(t,d,a).gpu.vertexBuffer!==original);
+});
+test('private scene compilations follow pending vertex validation even after the first scene retires',async t=>{
+  const d=geometryDevice(),array=new Float32Array(3*8192).fill(1);
+  d.scopeError={message:'initial upload failed'};
+  const first=sceneVertex(t,d,array);
+  d.scopeError=null;
+  const second=sceneVertex(t,d,array);
+  first.gpu.dispose();
+  await assert.rejects(second.gpu.whenIdle(),/initial upload failed/);
+  assert.equal(second.account.failed,true);
+  assert.ok(d.buffers.every(buffer=>buffer.destroyed));
+});
+test('a failed private scene split leaves the surviving GPU vertex allocation and its bytes intact',t=>{
+  const d=geometryDevice(),array=new Float32Array(3*8192).fill(3);
+  const first=sceneVertex(t,d,array),second=sceneVertex(t,d,array),original=first.gpu.vertexBuffer;
+  const next=array.slice();next[0]=6;
+  d.allocateError=new Error('split allocation failed');
+  assert.throws(()=>first.replace(next),/split allocation failed/);
+  assert.equal(first.account.bytes,0);
+  assert.equal(second.account.failed,false);
+  assert.ok(second.gpu.vertexBuffer===original&&!original.destroyed);
+  assert.equal(new Float32Array(original.data)[0],3);
+  // The final owner can update in place. The old key must no longer resolve.
+  assert.ok(second.replace(next));
+  assert.equal(new Float32Array(original.data)[0],6);
+  d.allocateError=null;
+  const fresh=sceneVertex(t,d,array).gpu.vertexBuffer;
+  assert.ok(fresh!==original);
+  assert.equal(new Float32Array(fresh.data)[0],3);
+});
 test('pinned native upload oracle never reads onUploadCallback for ordinary or interleaved attributes',()=>{
   for(const interleaved of [false,true]){
     const d=geometryDevice(),{source,backend}=nativeAttributeOracle(),g=geometry(),o=geometry();
