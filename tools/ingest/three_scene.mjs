@@ -516,17 +516,20 @@ function disjointNodeBatches(views,draws,pixelRatio,three){
   return batches;
 }
 
+function directCameraViews({source}){
+  const item=source?.nodeProgram&&source.packet;
+  return item&&item.nodeDirect&&item.nodeViews&&!item.nodeBundle&&!item.nodeIndirect&&
+    !item.occlusionTest&&!item.nodeStorage?.length&&!item.nodeVertexStorage?.length&&!(item.listMaterial.transmission>0);
+}
+
 // A native ArrayCamera already captured one immutable packet per selected
 // child. Keep object/side/view order (even for overlapping rectangles) unless
 // the caller explicitly selected the existing disjoint view-major order.
 function nativeViewPass(draws,batches,capacity,pixelRatio,viewport){
   let count=0;
-  for(const {source} of draws){
-    if(!source?.nodeProgram)return null;
-    const item=source.packet;
-    if(!item.nodeDirect||!item.nodeViews||item.nodeBundle||item.nodeIndirect||
-       item.occlusionTest||item.nodeStorage?.length||item.nodeVertexStorage?.length||item.listMaterial.transmission>0)return null;
-    count+=item.nodeViews.length;
+  for(const draw of draws){
+    if(!directCameraViews(draw))return null;
+    count+=draw.source.nodeViews.length;
     if(count>capacity)return null;
   }
   if(!count)return null;
@@ -4638,14 +4641,35 @@ export async function createGpuThreeScene(device,scene,{
           item.daylight=daylight;
         }
       }
+      // WebGPUBackend records the same source callbacks once, then executes
+      // the captured draws in camera order on independent color/depth layers.
+      // Select all views before the first clear so a short target cannot
+      // partially publish a frame. Ordinary ArrayCamera viewports share one.
+      const layers=arrayViews?.length&&arrayProfile.layerFrame
+        ?arrayViews.map((_,index)=>({...prepared,...arrayProfile.layerFrame(index)})):null;
       const nativeArray=!programArray&&arrayViews?.length&&!occlusion&&!framebufferCopies.length;
-      const batches=nativeArray&&batchDisjointViews===true&&disjointNodeBatches(arrayViews,draws,arrayProfile.pixelRatio??1,three);
-      const viewPass=nativeArray&&batchDisjointViews!==false&&!arrayViews.some(view=>view.background)&&
-        (!prepared.operations||prepared.operations.canCombinePasses?.())&&
+      const batches=nativeArray&&!layers&&batchDisjointViews===true&&disjointNodeBatches(arrayViews,draws,arrayProfile.pixelRatio??1,three);
+      const combineViews=nativeArray&&batchDisjointViews!==false&&!arrayViews.some(view=>view.background)&&
+        (!prepared.operations||prepared.operations.canCombinePasses?.());
+      const viewPass=combineViews&&!layers&&
         (draws[0]?.source?.nodeProgram
           ?nativeViewPass(draws,batches,meshOwner.nodeDrawCapacity,arrayProfile.pixelRatio??1,frame.viewport)
           :unlitViewPass(draws,arrayViews,sourceLayers));
-      if(viewPass){
+      if(layers&&combineViews&&draws.length<=meshOwner.nodeDrawCapacity&&draws.every(directCameraViews)){
+        // A camera index selects the layer even when earlier cameras are
+        // masked out. Each layer clears and resolves exactly once, including
+        // empty layers. Keep the source draw order within each layer.
+        for(const output of layers)output.draws=[];
+        for(const draw of draws)for(const view of draw.source.nodeViews)
+          layers[view.index].draws.push({...draw,nodeUniforms:view.uniforms});
+        logicalDraws=drawCalls=sourceDraws=backgroundPasses=backgroundColorPasses=0;
+        for(const output of layers){
+          renderer.render({...output,renderBundles:false,...(fogEnabled?{fog:null}:{})});backgroundSubmitted=true;live();
+          logicalDraws+=renderer.drawCount;drawCalls+=renderer.drawCallCount;
+          for(const draw of output.draws)if(draw.instanceCount!==0&&!draw.nodeIndirect?.skip)sourceDraws++;
+          backgroundColorPasses+=renderer.colorPassCount??1;
+        }
+      }else if(viewPass){
         // A single pass clears, resolves and applies source stores just once.
         const {sourceCount,...pass}=viewPass;
         renderer.render({...prepared,...pass,...(fogEnabled?{fog:null}:{})});backgroundSubmitted=true;live();
@@ -4682,83 +4706,79 @@ export async function createGpuThreeScene(device,scene,{
         if(batchHistory.latest.size)restoreBatchHistory([...batchHistory.latest.values()]);
         sourceDraws=programSourceDraws;backgroundPasses=backgrounds;backgroundColorPasses=passes+backgrounds;
       }else if(arrayViews?.length||capturedViews){
-        // One attachment clear precedes every view. A pass per ordered view span
-        // keeps camera/lighting uniforms immutable until its immediate submit,
-        // including overlapping viewports and transparent double-sided draws.
-        // These artificial boundaries share one source pass: retain multisample
-        // attachments until its final resolve, even if the source discards them.
+        // Ordered view spans keep their uniforms immutable across overlapping
+        // viewports and intervening copies. Preserve each attachment until
+        // that layer's last span, even when the source discards its contents.
         const discardStores={},retainStores={};
         for(const key of ['storeOp','depthStoreOp','stencilStoreOp'])if(prepared[key]==='discard'){
           discardStores[key]='discard';retainStores[key]='store';
         }
         const discards=Object.keys(discardStores).length!==0;
-        renderer.render({...prepared,...retainStores,draws:[],...(occlusion?{occlusion:{session:occlusion,objects:[]}}:{})});backgroundSubmitted=true;live();
-        const loaded={...prepared,...retainStores,loadOp:'load',depthLoadOp:'load',...(prepared.stencilLoadOp!==undefined?{stencilLoadOp:'load'}:{})};
-        let activeViewport=frame.viewport??null,passes=renderer.colorPassCount??1,logical=0,calls=0,backgrounds=0,geometrySubmitted=false;
-        const finishPass=()=>{
-          renderer.render({...loaded,...discardStores,draws:[],...(occlusion?{occlusion:{session:occlusion,objects:[]}}:{})});
-          passes+=renderer.colorPassCount??1;live();
+        let passes=0,logical=0,calls=0,backgrounds=0;
+        const emptyPass=output=>{
+          renderer.render({...output,draws:[],...(occlusion?{occlusion:{session:occlusion,objects:[]}}:{})});
+          backgroundSubmitted=true;passes+=renderer.colorPassCount??1;live();
         };
-        for(const view of arrayViews)if(view.background){
-          activeViewport=view.viewport??activeViewport;
-          if(activeViewport&&(activeViewport[2]===0||activeViewport[3]===0))continue;
-          backgroundOwner.render(view.background,{colorView:prepared.colorView,depthSlice:prepared.depthSlice,loadOp:'load',viewport:activeViewport,
-            scissor:frame.scissor??null,screenSize:arrayProfile.targetSize??null,timestamp:prepared.timestamp});
-          backgrounds++;live();
-        }
-        let nextCopy=0;
-        const copyAt=index=>{
-          while(framebufferCopies[nextCopy]?.index===index){
-            const source=typeof options.framebuffer==='function'?options.framebuffer():options.framebuffer;
-            if(!source)fail('FRAME','Native framebuffer copies require the borrowed resolved color texture');
-            const copies=framebufferCopies[nextCopy++].copies;
-            const copy=markers=>{
-              const encoder=device.createCommandEncoder({label:'f3d-native-framebuffer-copy'});
-              for(const marker of markers)passNodeFrame.textureOwner.encodeFramebufferCopy(marker.lease,encoder,source,options.depthbuffer);
-              device.queue.submit([encoder.finish()]);live();
-            };
-            // Unlike the artificial view boundaries, each ordinary source copy
-            // ends its pass with the requested stores, then resumes with loads.
-            if(discards)for(const marker of copies){finishPass();copy([marker]);}
-            else copy(copies);
-          }
-        };
-        if(batches){
-          for(const batch of batches)if(batch.draws.length){
-            renderer.render({...loaded,...batch,...(fogEnabled?{fog:null}:{})});
+        for(let layer=0;layer<(layers?.length??1);layer++){
+          const output=layers?layers[layer]:prepared,children=layers?[arrayViews[layer]]:arrayViews;
+          emptyPass({...output,...retainStores});
+          const loaded={...output,...retainStores,loadOp:'load',depthLoadOp:'load',...(output.stencilLoadOp!==undefined?{stencilLoadOp:'load'}:{})};
+          let activeViewport=frame.viewport??null,geometrySubmitted=false,nextCopy=0;
+          const priorBackgrounds=backgrounds;
+          const submit=span=>{
+            renderer.render({...loaded,...span});
             geometrySubmitted=true;logical+=renderer.drawCount;calls+=renderer.drawCallCount;passes+=renderer.colorPassCount??1;live();
+          };
+          for(const view of children)if(view.background){
+            if(!layers)activeViewport=view.viewport??activeViewport;
+            if(activeViewport&&(activeViewport[2]===0||activeViewport[3]===0))continue;
+            backgroundOwner.render(view.background,{colorView:output.colorView,depthSlice:output.depthSlice,loadOp:'load',viewport:activeViewport,
+              scissor:frame.scissor??null,screenSize:arrayProfile.targetSize??null,timestamp:output.timestamp});
+            backgrounds++;live();
           }
-        }else for(let i=0;i<draws.length;){
-          copyAt(i);
-          const {object,material,native,views:nativeViews}=drawObjects[i];
-          const repetitions=object.isSprite&&!native?spriteCount(object):1;
-          const views=native?(nativeViews??[{viewport:null,uniforms:draws[i].nodeUniforms}]):arrayViews;
-          for(const view of views){
-          if(!native&&!sourceLayers(object,view.camera))continue;
-          const viewport=native&&view.viewport?[...view.viewport.map(n=>Math.floor(n*(arrayProfile.pixelRatio??1))),
-            frame.viewport?.[4]??0,frame.viewport?.[5]??1]:view.viewport;
-          activeViewport=viewport??activeViewport;
-          if(activeViewport&&(activeViewport[2]===0||activeViewport[3]===0))continue;
-          // NodeBuilder selects perspective attenuation from the ArrayCamera;
-          // its per-view matrix uniform still comes from the current child.
-          const draw=native?{...draws[i],nodeUniforms:view.uniforms}:object.isSprite?{...draws[i],worldMatrix:threeSpriteWorldMatrix(three,fixedObject(object),materialState(material),view.camera,
-            {perspective:camera.isPerspectiveCamera===true})}:draws[i];
-          // Source draws every instance in this view before advancing views;
-          // overlapping translucent viewports make that order observable.
-          for(let instance=0;instance<repetitions;instance++){
-            renderer.render({...loaded,viewport:activeViewport,viewProjection:native?prepared.viewProjection:view.viewProjection,
-              lighting:native?lighting:{...view.lighting,lights:lighting.lights},draws:[draw],
-              ...(occlusion?{occlusion:{session:occlusion,objects:[drawObjects[i]]}}:{}),...(fogEnabled?{fog:native?null:view.fog}:{})});
-            geometrySubmitted=true;logical+=renderer.drawCount;calls+=renderer.drawCallCount;passes+=renderer.colorPassCount??1;live();
+          const copyAt=index=>{
+            while(framebufferCopies[nextCopy]?.index===index){
+              const source=typeof options.framebuffer==='function'?options.framebuffer():options.framebuffer;
+              if(!source)fail('FRAME','Native framebuffer copies require the borrowed resolved color texture');
+              const copies=framebufferCopies[nextCopy++].copies;
+              const copy=markers=>{
+                const encoder=device.createCommandEncoder({label:'f3d-native-framebuffer-copy'});
+                for(const marker of markers)passNodeFrame.textureOwner.encodeFramebufferCopy(marker.lease,encoder,source,options.depthbuffer,layer);
+                device.queue.submit([encoder.finish()]);live();
+              };
+              // A source copy ends its pass with the requested stores.
+              if(discards)for(const marker of copies){emptyPass({...loaded,...discardStores});copy([marker]);}
+              else copy(copies);
+            }
+          };
+          if(batches){
+            for(const batch of batches)if(batch.draws.length)submit({...batch,...(fogEnabled?{fog:null}:{})});
+          }else for(let i=0;i<draws.length;){
+            copyAt(i);
+            const {object,material,native,views:nativeViews}=drawObjects[i];
+            const repetitions=object.isSprite&&!native?spriteCount(object):1;
+            const views=native?(nativeViews??[{viewport:null,uniforms:draws[i].nodeUniforms}]):children;
+            for(const view of views){
+              if(native?layers&&view.index!==layer:!sourceLayers(object,view.camera))continue;
+              // The source per-layer bundle inherits the target's pass viewport.
+              if(!layers&&view.viewport)activeViewport=native?[...view.viewport.map(n=>Math.floor(n*(arrayProfile.pixelRatio??1))),
+                frame.viewport?.[4]??0,frame.viewport?.[5]??1]:view.viewport;
+              if(activeViewport&&(activeViewport[2]===0||activeViewport[3]===0))continue;
+              // NodeBuilder selects perspective attenuation from the ArrayCamera;
+              // the per-view matrix uniform comes from the current child.
+              const draw=native?{...draws[i],nodeUniforms:view.uniforms}:object.isSprite?{...draws[i],worldMatrix:threeSpriteWorldMatrix(three,fixedObject(object),materialState(material),view.camera,
+                {perspective:camera.isPerspectiveCamera===true})}:draws[i];
+              for(let instance=0;instance<repetitions;instance++)submit({
+                viewport:activeViewport,viewProjection:native?output.viewProjection:view.viewProjection,
+                lighting:native?lighting:{...view.lighting,lights:lighting.lights},draws:[draw],
+                ...(occlusion?{occlusion:{session:occlusion,objects:[drawObjects[i]]}}:{}),...(fogEnabled?{fog:native?null:view.fog}:{})});
+            }
+            i+=repetitions;
           }
-          }
-          i+=repetitions;
+          copyAt(draws.length);
+          // A background-only layer needs a resolve after its last write.
+          if(discards||backgrounds>priorBackgrounds&&!geometrySubmitted&&output.resolveTarget)emptyPass({...loaded,...discardStores});
         }
-        copyAt(draws.length);
-        // Apply source discards once all artificial view spans have finished.
-        // The initial clear resolves before background writes, so background-only
-        // frames still need the existing final resolve even without a discard.
-        if(discards||backgrounds&&!geometrySubmitted&&prepared.resolveTarget)finishPass();
         logicalDraws=logical;drawCalls=calls;sourceDraws=items.reduce((n,item)=>n+(item.nodeProgram?
           item.instanceCount===0||item.nodeIndirect?.skip?0:item.nodeViews?.length??1:arrayViews.filter(v=>sourceLayers(item.object,v.camera)).length),0);
         backgroundPasses=backgrounds;backgroundColorPasses=passes+backgrounds;

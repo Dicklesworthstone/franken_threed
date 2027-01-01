@@ -117,6 +117,32 @@ test(`${Light.name} ordinary materials capture queued maps, source uniforms and 
   assert.equal(f.renderer.info.f3d.route, 'general-webgpu'); assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+for (const shadows of [false, true])
+test(`ordinary SpotLight keeps uploaded geometry through map removal and restoration (shadows=${shadows})`, async t => {
+  const f = fixture(t, T.SpotLight, {shadows}), texture = map(t);
+  const position = f.object.geometry.attributes.position, original = position.array.slice();
+  await f.renderer.init();
+  for (const image of [texture, null, texture]) {
+    f.light.map = image;
+    f.renderer._advanceAnimationFrame();
+    f.renderer.render(f.scene, f.camera);
+    position.setX(0, original[0] + 2);
+  }
+  await f.renderer.waitForGPU();
+  const receivers = new Set(programs(f).map(p => p.fragment));
+  const rendered = draws(f).filter(draw => receivers.has(draw.pipeline.fragment.module.code));
+  assert.equal(rendered.length, 3);
+  assert.deepEqual(rendered.map(draw => !!mapView(draw)), [true, false, true]);
+  for (const draw of rendered) {
+    assert.ok([...draw.streams.values()].some(buffer => {
+      const bytes = draw.contents.get(buffer);
+      return bytes.byteLength === original.byteLength &&
+        new Float32Array(bytes.buffer, bytes.byteOffset, original.length).every((v, i) => v === original[i]);
+    }), 'CPU-only edits must remain GPU-stale');
+  }
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
 for (const Light of [T.IESSpotLight, T.ProjectorLight])
 for (const shadowType of [T.BasicShadowMap, T.PCFShadowMap, T.VSMShadowMap])
 test(`${Light.name} source shadow type ${shadowType} retains caster callbacks, update controls and shared inputs`, async t => {

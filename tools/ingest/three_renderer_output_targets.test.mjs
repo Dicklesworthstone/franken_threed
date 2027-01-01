@@ -1207,8 +1207,14 @@ test('deferred MRT output captures physical attachment count and invalidates a m
   f.renderer.setOutputRenderTarget(f.target); await accepted;
   assert.equal(drawPasses(f.device)[0].desc.colorAttachments.length, 2);
   assert.equal(f.renderer.getOutputRenderTarget(), f.target); assert.equal(f.renderer.getRenderTarget(), null);
-  assert.throws(() => f.renderer.render(f.scene, f.camera), {code: 'THREE_NODE_PROGRAM_MRT'});
-  assert.equal(drawPasses(f.device).length, 1); assert.equal(f.renderer._nodeCaptureBytes, 0);
+  f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
+  f.renderer.setOutputRenderTarget(target);
+  f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
+  assert.deepEqual(drawPasses(f.device).map(pass => pass.desc.colorAttachments.length), [2, 1, 2]);
+  const draws = nativeDraws(f.device);
+  assert.deepEqual(draws.map(draw => draw.pipeline.fragment.targets.length), [2, 1, 2]);
+  assert.notEqual(draws[0].pipeline, draws[1].pipeline);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
 test('MRT output conversion fails at use while explicit clears retain every attachment', async t => {

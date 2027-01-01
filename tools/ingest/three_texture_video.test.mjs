@@ -55,6 +55,50 @@ test('first ready frame uploads even before a frame callback; repeated unchanged
   assert.equal(d.textures.length,1);assert.equal(d.mipPasses.length,0);assert.equal(t.version,0);
   await p.whenIdle();p.dispose();assert.equal(video.callbackCalls,0);assert.equal(native.destroyed,true);
 });
+test('WebGL video converts only requested frames at decoded size and falls back on canvas loss',()=>{
+  const before=globalThis.OffscreenCanvas,frames=[];
+  const {d,t,p,video}=setup(true,{webglVersioning:true});
+  globalThis.OffscreenCanvas=class {
+    constructor(width,height){assert.deepEqual([width,height],[4,2]);}
+    getContext(kind){
+      assert.equal(kind,'2d');
+      return {canvas:this,isContextLost:()=>this.lost,drawImage(...args){frames.push([this.globalCompositeOperation,...args]);}};
+    }
+  };
+  try{
+    t.needsUpdate=true;p.prepare([t]);p.update([t]);
+    const canvas=d.externalCopies[0].source.source;
+    assert.ok(canvas instanceof globalThis.OffscreenCanvas);
+    t.needsUpdate=true;p.update([t]);
+    assert.equal(d.externalCopies[1].source.source,canvas);
+    canvas.lost=true;t.needsUpdate=true;p.update([t]);
+    assert.equal(d.externalCopies[2].source.source,video);
+    assert.deepEqual(frames,[['copy',video,0,0],['copy',video,0,0]]);
+  }finally{
+    if(before===undefined)delete globalThis.OffscreenCanvas;else globalThis.OffscreenCanvas=before;
+    p.dispose();
+  }
+});
+test('WebGL video leaves the single sRGB decode to the material after filtering',async()=>{
+  const {d,t,p,video}=setup(true,{webglVersioning:true});
+  t.needsUpdate=true;
+  p.prepare([t]);
+  const binding=p.binding(t);
+  assert.equal(binding.view.format,'rgba8unorm');
+  assert.equal(t.colorSpace,T.SRGBColorSpace);
+  assert.equal(d.externalCopies[0].source.source,video);
+  assert.equal(d.externalCopies[0].destination.colorSpace,'srgb');
+  t.needsUpdate=true;
+  p.update([t]);
+  assert.equal(p.binding(t).view,binding.view);
+  assert.equal(d.externalCopies.length,2);
+  const linear=new VideoTexture(video);linear.source=t.source;linear.colorSpace=T.NoColorSpace;
+  linear.needsUpdate=true;p.prepare([linear]);
+  assert.equal(p.binding(linear).view.format,'rgba8unorm');
+  assert.notEqual(p.nativeTexture(t),p.nativeTexture(linear),'r186 keys video residency by source color space');
+  linear.dispose();assert.equal(p.nativeTexture(t).destroyed,false);
+  await p.whenIdle();p.dispose();
+});
 test('frame notifications and seeks copy once per acknowledged version without mutating playback',()=>{
   const {d,t,p,video}=setup();p.prepare([t]);const b=p.binding(t);
   for(const time of [1,8,.5]){video.currentTime=time;t.needsUpdate=true;p.update([t,t]);p.update([t]);}

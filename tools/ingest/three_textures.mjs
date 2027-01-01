@@ -1,5 +1,6 @@
 /** Versioned source Texture residency for the explicit r186 scene bridge.
- * Owns only GPU textures/samplers; never decodes URLs, replaces source images,
+ * Owns GPU textures/samplers and private WebGL video conversion canvases.
+ * Never decodes URLs, replaces source images,
  * closes caller images or controls playback. prepare() admits a whole set before
  * allocations; update() uploads only requested texture/source versions. Native
  * failures are terminal, callback exceptions preserve their source upload history.
@@ -802,9 +803,10 @@ function textureInspector(T,{
     const allocationColorSpace=nativeMedia&&srgbView&&!video&&!html&&!layered&&!cube&&!nativeTarget&&nativeAllocation!=='default'
       ?residentColorSpace??colorSpace:undefined;
     const srgb=allocationColorSpace===undefined||allocationColorSpace===colorSpace?srgbColor:srgbTransfer(allocationColorSpace);
-    // External video conversion rounds into the destination format. An sRGB
-    // sampling view over linear storage cannot undo that earlier rounding.
-    const requestedFormat=srgb&&srgbView?'rgba8unorm-srgb':baseFormat,
+    // WebGLTextures forces linear storage for video. The r186 map and
+    // emissive chunks decode after filtering, so an sRGB view decodes twice.
+    // Native WebGPU instead converts the external image into its sampled format.
+    const requestedFormat=srgb&&srgbView&&!(webglVersioning&&video)?'rgba8unorm-srgb':baseFormat,
       viewFormat=cubeDefault?'rgba8unorm':requestedFormat,
       format=nativeAllocation==='default'||(nativeMedia&&video)?viewFormat:baseFormat;
     const sampler=mapSampler(t,levels,controls,anisotropy,filterable);
@@ -926,10 +928,11 @@ export function createGpuThreeTextures(device,{
     if(d.fixedMap)d.key+='/'+t.id;
     // WebGLTextures.getTextureCacheKey distinguishes source options even
     // when they lower to the same sampler (e.g. wrapR on a 2D texture).
-    if(webglVersioning && d.viewDimension==='2d' && !d.video){
-      const tex=input?.view??t;
-      d.webglKey=webglTextureCacheKey(tex);
-      d.key+='/'+d.webglKey;
+    if(webglVersioning && d.viewDimension==='2d' && !d.nativeMedia){
+      const key=webglTextureCacheKey(input?.view??t);
+      // Video shares the source cache key, but has its own frame upload clock.
+      if(!d.video)d.webglKey=key;
+      d.key+='/'+key;
     }
     // A ready rVFC video has no source upload until its first requested version.
     // Automatic bindings use their existing default texture while it is pending.
@@ -1501,6 +1504,17 @@ export function createGpuThreeTextures(device,{
       });
     }finally{if(d.flipY)target.destroy();}
   }
+  function webglVideoSource(image,a,d){
+    // Direct WebGPU video copies and WebGL texImage2D can round YUV to RGB
+    // differently. Use the browser's 2D conversion at the decoded extent,
+    // without a CPU readback. Replace the entire preceding frame, alpha too.
+    if(typeof OffscreenCanvas!=='function'||image.videoWidth!==d.width||image.videoHeight!==d.height)return image;
+    const context=a.videoContext??=new OffscreenCanvas(d.width,d.height).getContext('2d');
+    if(!context||context.isContextLost?.())return image;
+    context.globalCompositeOperation='copy';
+    context.drawImage(image,0,0);
+    return context.canvas;
+  }
   function upload(t,r,d,element){
     const captured=queuedDataMap?.(t),input=captured?.view??t;
     if(d.externalTexture){r.version=t.version;r.resource.sourceVersion=t.source.version;return;}
@@ -1686,10 +1700,11 @@ export function createGpuThreeTextures(device,{
         // remains usable. GPU scope failures stay terminal.
         const liveSource=d.nativeMedia&&instance(image,'HTMLVideoElement')||d.nativeUpload&&
           (instance(image,'HTMLImageElement')||instance(image,'HTMLCanvasElement')||instance(image,'OffscreenCanvas'));
+        const source=webglVersioning&&d.video&&!d.nativeMedia?webglVideoSource(image,a,d):image;
         const copy=liveSource?checked:native;
         copy(()=>{
           try {
-            device.queue.copyExternalImageToTexture({source:image,flipY:!decodedBitmap&&d.flipY},
+            device.queue.copyExternalImageToTexture({source,flipY:!decodedBitmap&&d.flipY},
               {texture:a.texture,colorSpace:'srgb',premultipliedAlpha:!decodedBitmap&&d.premultiplyAlpha,mipLevel:level,
                 ...(d.cube?{origin:[0,0,layer]}:{})},
               [Math.max(1,d.width>>level),Math.max(1,d.height>>level)]);

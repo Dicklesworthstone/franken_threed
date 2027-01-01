@@ -182,6 +182,60 @@ test('render and compute snapshots remain independent while later calls continue
   assert.equal(f.owner.hasTimestampQuery('r:1:f1'), false);
 });
 
+test('Inspector rolls full per-type pools while the first map is still live', async t => {
+  const warnings = [], gate = deferred();
+  const f = fixture(t, {maxQueries: 4, autoResolve: true, warn: message => warnings.push(message)});
+  f.d.map = gate.promise;
+  function submit(type, id) {
+    const token = f.owner.begin(type, `${type}:${id}:f1`);
+    const writes = token.writes();
+    assert.ok(writes);
+    token.validate(Promise.resolve());
+    return writes.querySet;
+  }
+  const first = submit('render', 1);
+  submit('render', 2);
+  const compute = submit('compute', 1);
+  assert.equal(f.buffers.length, 0);
+  const tail = submit('render', 3);
+  assert.notEqual(first, tail);
+  assert.equal(f.buffers.length, 2);
+  const reading = f.owner.resolve('render');
+  // r186 resets the intermediate offsets when a second full pool cannot
+  // be mapped yet. Only the sealed snapshot and newest tail are visible.
+  for (let i = 4; i <= 15; i++) assert.equal(submit('render', i), tail);
+  assert.equal(f.queries.length, 3);
+  assert.equal(f.owner.pendingCount, 4);
+  assert.equal(submit('compute', 2), compute);
+  assert.notEqual(submit('compute', 3), compute);
+  const computing = f.owner.resolve('compute');
+  assert.equal(f.owner.hasTimestampQuery('render:1:f1'), false);
+  gate.resolve();
+  assert.equal(await reading, 1.5);
+  assert.equal(await computing, 1.5);
+  assert.equal(f.owner.hasTimestampQuery('render:1:f1'), true);
+  assert.equal(f.owner.hasTimestampQuery('render:15:f1'), false);
+  assert.equal(await f.owner.resolve('render'), .75);
+  assert.equal(f.owner.hasTimestampQuery('render:14:f1'), false);
+  assert.equal(f.owner.hasTimestampQuery('render:15:f1'), true);
+  assert.equal(await f.owner.resolve('compute'), .75);
+  assert.equal(f.owner.pendingCount, 0);
+  assert.deepEqual(warnings, []);
+});
+
+test('Inspector never auto-resolves a pair still being encoded', async t => {
+  const f = fixture(t, {maxQueries: 2, autoResolve: true});
+  const first = f.owner.begin('render', 'a:f1');
+  first.writes();
+  assert.equal(f.owner.begin('render', 'b:f1').writes(), undefined);
+  assert.equal(f.buffers.length, 0);
+  assert.equal(first.writes().endOfPassWriteIndex, 1);
+  first.validate(Promise.resolve());
+  assert.ok(f.owner.begin('render', 'c:f1').writes());
+  assert.equal(await f.owner.resolve(), .75);
+  assert.equal(f.owner.hasTimestampQuery('a:f1'), true);
+});
+
 test('capacity exhaustion preserves draws and reports unavailable calls without overwriting live queries', async t => {
   const f = fixture(t, {maxQueries: 2, maxFrames: 2});
   const first = f.owner.begin('render', 'r:1:f1'); first.writes();

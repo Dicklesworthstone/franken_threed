@@ -346,6 +346,12 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
     },
     capture(attribute) { return upload(attribute, () => {}, () => attribute.onUploadCallback()).array; },
     markPrivate(attribute, source) { privateAttributes.set(attribute, source); },
+    // Queued views can still refer to an older generation. A live attribute
+    // can only join the current accepted image, never its mutable CPU array.
+    retainedImage(entry, array) {
+      const image = privateAttributes.has(entry.owner) ? array : eligible(entry) && histories.get(entry.owner)?.array;
+      return retained.has(image) ? image : null;
+    },
     hasSelectedView(source, owners) {
       for (const owner of owners.keys()) if (privateAttributes.get(owner) === source) return true;
       return false;

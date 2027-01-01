@@ -5,6 +5,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as T from '../../upstream/three.js/build/three.webgpu.js';
 import {DynamicLighting} from '../../upstream/three.js/examples/jsm/lighting/DynamicLighting.js';
+import {ClusteredLighting} from '../../upstream/three.js/examples/jsm/lighting/ClusteredLighting.js';
+import ClusteredLightsNode from '../../upstream/three.js/examples/jsm/tsl/lighting/ClusteredLightsNode.js';
+import {registerClusteredLighting} from './three_node_program.mjs';
 import SourceWebGPUAttributeUtils from '../../upstream/three.js/src/renderers/webgpu/utils/WebGPUAttributeUtils.js';
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
@@ -309,8 +312,9 @@ test('native compileAsync ignores custom dispatch while preserving the source de
   assert.equal(f.renderer._nodeCaptureBytes,0);
 });
 
-test('native custom object dispatch uses its live source lights for every material pass',async t=>{
-  const f=fixture(t);f.mesh.material=new T.MeshLambertNodeMaterial();f.mesh.frustumCulled=false;
+for(const Material of [T.MeshLambertNodeMaterial,T.MeshStandardMaterial])
+test(`native custom object dispatch uses its live source lights for every material pass (${Material.name})`,async t=>{
+  const f=fixture(t);f.mesh.material=new Material();f.mesh.frustumCulled=false;
   const a=new T.AmbientLight(),b=new T.AmbientLight();a.color.setRGB(.125,.25,.375);b.color.setRGB(.625,.75,.875);
   f.scene.add(a);let supplied=null;
   f.renderer.setRenderObjectFunction(function(object,scene,camera,geometry,material,group,lights,clipping){
@@ -613,16 +617,12 @@ for(const firstUse of ['render','compileAsync'])test(`native selected inputs def
   f.renderer.render(f.scene,f.camera);
   color.array.fill(0);position.array.fill(-99);await drain(f.renderer);
   const draws=nativeDraws(f.device);assert.equal(draws.length,firstUse==='render'?2:1);
-  const draw=draws.at(-1),stream=name=>{
-    const match=new RegExp('@location\\(\\s*(\\d+)\\s*\\)\\s+'+name+'\\s*:').exec(draw.pipeline.vertex.module.code);
-    assert.ok(match,`source shader input ${name}`);
-    const slot=draw.pipeline.vertex.buffers.findIndex(layout=>layout.attributes.some(a=>a.shaderLocation===Number(match[1])));
-    return draw.contents.get(draw.streams.get(slot));
-  };
-  const bytes=stream('color');
-  assert.deepEqual([...new Float32Array(bytes.buffer,bytes.byteOffset,color.count*3)],Array(color.count*3).fill(Math.fround(128/255)));
-  const positions=stream('position');
-  assert.deepEqual(new Float32Array(positions.buffer,positions.byteOffset,original.length),original);
+  const draw=draws.at(-1);
+  for(let i=0;i<color.count;i++){
+    // Native RGB byte inputs have a fourth padding lane in the vertex layout.
+    assert.deepEqual(nativeVertexValues(draw,'color',i,'unorm8x4').slice(0,3),Array(3).fill(Math.fround(128/255)));
+    assert.deepEqual(nativeVertexValues(draw,'position',i),[...original.subarray(i*3,i*3+3)]);
+  }
   assert.deepEqual(color.updateRanges,[{start:0,count:3}],'first selected upload leaves its initial ranges pending');
   assert.equal(f.renderer._nodeCaptureBytes,0);
 });
@@ -1351,9 +1351,13 @@ test('queued Physical feature changes keep earlier programs and shared lookup st
   assert.equal(f.renderer._nodeCaptureBytes,0);
 });
 
-test('native storage captures queued upload versions and ignores CPU edits without needsUpdate',async t=>{
-  const f=fixture(t),attribute=new T.StorageBufferAttribute(new Float32Array([.125,.375,.625,1]),4);
-  f.material.colorNode=T.TSL.storage(attribute,'vec4',1).toReadOnly().element(0).rgb;
+for(const typed of [false,true])
+test(`native storage captures queued upload versions and ignores CPU edits without needsUpdate (${typed?'attributeArray':'storage'})`,async t=>{
+  const f=fixture(t),values=new Float32Array([.125,.375,.625,1]);
+  const storage=typed?T.TSL.attributeArray(values,'vec4'):T.TSL.storage(new T.StorageBufferAttribute(values,4),'vec4',1);
+  const attribute=storage.value;
+  if(typed)assert.equal(storage.bufferCount,values);
+  f.material.colorNode=storage.toReadOnly().element(0).rgb;
   await f.renderer.init();f.renderer.render(f.scene,f.camera);
   attribute.array.set([.875,.625,.375,1]);attribute.needsUpdate=true;
   f.renderer.render(f.scene,f.camera);
@@ -1364,9 +1368,19 @@ test('native storage captures queued upload versions and ignores CPU edits witho
   const buffer=storageResources(draws[0])[0].buffer;
   assert.equal(f.device.writes.filter(write=>write.buffer===buffer).length,2,
     'the later unchanged version must not re-upload source CPU data');
+  assert.equal(new Set(draws.map(draw=>draw.pipeline)).size,1);
   assert.equal(new Set(draws.flatMap(storageResources).map(resource=>resource.buffer)).size,1,
     'sequential source renders share the renderer-owned storage allocation');
   assert.equal(f.renderer._nodeCaptureBytes,0);await f.renderer.waitForGPU();
+});
+
+test('native storage rejects a typed count unrelated to the backing attribute',async t=>{
+  const f=fixture(t),storage=T.TSL.attributeArray(new Int32Array(8),'ivec4');
+  storage.bufferCount=new Int32Array(8);
+  f.material.colorNode=T.TSL.vec3(storage.toReadOnly().element(0).xyz);
+  await f.renderer.init();
+  assert.throws(()=>f.renderer.render(f.scene,f.camera),{code:'THREE_NODE_PROGRAM_STORAGE'});
+  assert.equal(nativeDraws(f.device).length,0);
 });
 
 test('native storage partial uploads preserve GPU-visible bytes outside requested ranges',async t=>{
@@ -2199,6 +2213,58 @@ test(`ordinary built-in ${slot} reaches source native shaders and captures queue
   assert.equal(f.renderer._nodeCaptureBytes,0);
 });
 
+test('ClusteredLighting updates the shared light index grid once before each scene render',async t=>{
+  registerClusteredLighting(ClusteredLighting,ClusteredLightsNode);
+  const f=fixture(t);recordCompute(f.device);
+  f.renderer.lighting=new ClusteredLighting();
+  f.mesh.material=new T.MeshPhongNodeMaterial();
+  const lights=Array.from({length:12},(_,i)=>new T.PointLight(0xffffff,i+1,9));
+  f.scene.add(new T.Mesh(f.mesh.geometry,f.mesh.material),...lights);
+  const markers=new T.MeshBasicNodeMaterial();
+  markers.colorNode=T.TSL.instancedBufferAttribute(new T.InstancedBufferAttribute(new Float32Array(36),3));
+  f.scene.add(new T.InstancedMesh(f.mesh.geometry,markers,12));
+  await f.renderer.init();
+  const node=f.renderer.lighting.getNode(f.scene).setSize(64,64);
+  f.renderer.render(f.scene,f.camera);
+  assert.equal(node._lightsCount.value,12);
+  f.scene.remove(...lights.slice(1));
+  f.renderer._nodes.nodeFrame.update();
+  f.renderer.render(f.scene,f.camera);
+  assert.equal(node._lightsCount.value,1);
+  f.scene.remove(lights[0]);
+  f.renderer._nodes.nodeFrame.update();
+  f.renderer.render(f.scene,f.camera);
+  assert.equal(node._lightsCount.value,0);
+  await f.renderer.waitForGPU();
+  assert.equal(f.device.computePasses.length,3);
+  assert.ok(f.device.computePasses.every(pass=>pass.dispatches.length===1));
+  const draws=nativeDraws(f.device);
+  assert.equal(draws.length,9);
+  for(const [i,draw] of draws.entries()){
+    const buffer=storageResources(draw).find(resource=>resource.buffer.size===node._lightIndexes.value.array.byteLength)?.buffer;
+    assert.ok(buffer,`draw ${i} missing cluster grid of ${node._lightIndexes.value.array.byteLength} bytes`);
+    const pass=f.device.computePasses[Math.floor(i/3)];
+    assert.ok([...pass.groups.values()].some(group=>group.entries.some(entry=>entry.resource?.buffer===buffer)));
+  }
+  assert.equal(f.renderer._nodeCaptureBytes,0);
+});
+
+test('ClusteredLighting refuses substituted grid hooks before compute dispatch',async t=>{
+  registerClusteredLighting(ClusteredLighting,ClusteredLightsNode);
+  const f=fixture(t);recordCompute(f.device);
+  f.mesh.material=new T.MeshPhongNodeMaterial();
+  f.scene.add(new T.PointLight());
+  await f.renderer.init();
+  for(const method of ['setLights','getBuiltinLights','setupLights','create','updateBefore','getNode','createNode']){
+    f.renderer.lighting=new ClusteredLighting();
+    const owner=method.endsWith('Node')?f.renderer.lighting:f.renderer.lighting.getNode(f.scene);
+    owner[method]=()=>assert.fail('replacement grid hook ran');
+    assert.throws(()=>f.renderer.render(f.scene,f.camera),{code:'THREE_NODE_PROGRAM_LIGHTS'},method);
+  }
+  assert.equal(f.device.computePasses.length,0);
+  assert.equal(f.renderer._nodeCaptureBytes,0);
+});
+
 test('DynamicLighting keeps one batched shader and snapshots counts across the fixed light limit',async t=>{
   const f=fixture(t);
   f.renderer.lighting=new DynamicLighting({maxPointLights:12});
@@ -2460,12 +2526,18 @@ function skinPalette(draw){
   return [...new Float32Array(bytes.buffer,bytes.byteOffset+offset,resource.size/4)];
 }
 
-function skinVertexValues(draw,name,vertex=0){
+function nativeVertexValues(draw,name,vertex=0,expectedFormat){
   const match=new RegExp('@location\\(\\s*(\\d+)\\s*\\)\\s+'+name+'\\s*:').exec(draw.pipeline.vertex.module.code);
-  assert.ok(match,`source skinning input ${name}`);
+  assert.ok(match,`source shader input ${name}`);
   const location=Number(match[1]),slot=draw.pipeline.vertex.buffers.findIndex(layout=>layout.attributes.some(a=>a.shaderLocation===location));
   const layout=draw.pipeline.vertex.buffers[slot],attribute=layout.attributes.find(a=>a.shaderLocation===location);
   const bytes=draw.contents.get(draw.streams.get(slot)),offset=attribute.offset+vertex*layout.arrayStride;
+  if(expectedFormat)assert.equal(attribute.format,expectedFormat);
+  if(attribute.format==='unorm8x4'||attribute.format==='unorm16x4'){
+    const Type=attribute.format==='unorm8x4'?Uint8Array:Uint16Array;
+    const max=Type===Uint8Array?255:65535;
+    return Array.from(new Type(bytes.buffer,bytes.byteOffset+offset,4),value=>Math.fround(value/max));
+  }
   const Type=attribute.format.startsWith('uint')?Uint32Array:Float32Array;
   return [...new Type(bytes.buffer,bytes.byteOffset+offset,Number(/x([234])$/.exec(attribute.format)?.[1]??1))];
 }
@@ -2505,11 +2577,12 @@ test(`packed ${registered?'registered':'inherited'} skin ${Type.name} ${interlea
   await drain(f.renderer);
   const draws=customSkinnedDraws(f.device);assert.equal(draws.length,2);
   assert.deepEqual(draws.map(draw=>skinPalette(draw)[28]),[.25,.75]);
-  assert.deepEqual(draws.map(draw=>skinVertexValues(draw,'position')),[initialPosition,[.125,initialPosition[1],initialPosition[2]]]);
-  assert.deepEqual(draws.map(draw=>skinVertexValues(draw,'skinIndex')),[[0,1,0,0],[1,0,0,0]]);
-  assert.deepEqual(draws.map(draw=>skinVertexValues(draw,'skinWeight')),[initialWeights,[1,0,0,0]]);
-  assert.deepEqual(skinVertexValues(draws[1],'skinIndex',1),[0,1,0,0],'unrequested joints remain GPU-stale');
-  assert.deepEqual(skinVertexValues(draws[1],'skinWeight',1),initialWeights,'unrequested weights remain GPU-stale');
+  const weightFormat=interleaved?'float32x4':`unorm${Type.BYTES_PER_ELEMENT*8}x4`;
+  assert.deepEqual(draws.map(draw=>nativeVertexValues(draw,'position')),[initialPosition,[.125,initialPosition[1],initialPosition[2]]]);
+  assert.deepEqual(draws.map(draw=>nativeVertexValues(draw,'skinIndex')),[[0,1,0,0],[1,0,0,0]]);
+  assert.deepEqual(draws.map(draw=>nativeVertexValues(draw,'skinWeight',0,weightFormat)),[initialWeights,[1,0,0,0]]);
+  assert.deepEqual(nativeVertexValues(draws[1],'skinIndex',1),[0,1,0,0],'unrequested joints remain GPU-stale');
+  assert.deepEqual(nativeVertexValues(draws[1],'skinWeight',1,weightFormat),initialWeights,'unrequested weights remain GPU-stale');
   assert.ok(uniformBlocks(draws[0]).flat().includes(.375));assert.ok(uniformBlocks(draws[1]).flat().includes(.625));
   assert.equal(setups,1);assert.equal(f.renderer._nodeCaptureBytes,0);
 });

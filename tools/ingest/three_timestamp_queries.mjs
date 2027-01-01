@@ -84,7 +84,7 @@ export function createVisualPassTimings(device, wasm) {
 }
 
 export function createThreeTimestampQueries({getDevice, enabled, signal = null, maxQueries = 2048,
-  maxFrames = 512, warn = () => {}} = {}) {
+  maxFrames = 512, autoResolve = false, warn = () => {}} = {}) {
   if (typeof getDevice !== 'function' || typeof enabled !== 'function' ||
       !Number.isSafeInteger(maxQueries) || maxQueries < 2 || maxQueries % 2 ||
       !Number.isSafeInteger(maxFrames) || maxFrames < 1) fail('OPTIONS', 'Expected device/tracking accessors and positive query limits');
@@ -167,6 +167,22 @@ export function createThreeTimestampQueries({getDevice, enabled, signal = null, 
     state.skipped.add(frame);
     if (state.skipped.size > maxFrames) state.skipped.delete(state.skipped.values().next().value);
   }
+  function rollPool(type, state) {
+    // Only submitted passes precede a resolve on the queue. A nested draw
+    // must never seal a parent encoder's unfinished pair.
+    for (const record of state.pending) if (!record.submitted) return;
+    if (!state.resolving) {
+      resolve(type).catch(stop);
+      live();
+      return;
+    }
+    // As in r186 allocateQueriesForContext, a full pool during a pending
+    // read starts a fresh offset table. Retire only the intervening calls,
+    // never the snapshot owned by the live mapping.
+    for (const record of state.pending) release(record);
+    state.pending.clear();
+    state.skipped.clear();
+  }
   function begin(type, uid, context = null) {
     live(); const state = stateOf(type), match = typeof uid === 'string' && uid.match(/:f(\d+)$/);
     if (!match || !Number.isSafeInteger(Number(match[1]))) fail('UID', 'Timestamp UID must include its captured frame');
@@ -179,7 +195,10 @@ export function createThreeTimestampQueries({getDevice, enabled, signal = null, 
         const d = device(); if (!d) return undefined;
         let first = false;
         if (!record) {
-          if (records.size * 2 >= maxQueries) {
+          if (autoResolve && state.pending.size * 2 >= maxQueries) rollPool(type, state);
+          // Inspector owns an independent pool per type. Explicit visual
+          // telemetry budgets still cap all outstanding pairs, including maps.
+          if ((autoResolve ? state.pending : records).size * 2 >= maxQueries) {
             // Instrumentation must never block a synchronous draw or reuse a
             // query still owned by an outstanding mapping operation. A later
             // resolution marks this call unavailable to the Inspector.
@@ -194,10 +213,12 @@ export function createThreeTimestampQueries({getDevice, enabled, signal = null, 
           records.add(record); state.pending.add(record); state.seen = true;
           first = true;
         } else if (!state.pending.has(record)) fail('STALE', 'Cannot append passes after resolving their timestamp');
+        record.submitted = false;
         return {querySet: record.page.query, ...(first ? {beginningOfPassWriteIndex: record.index} : {}), endOfPassWriteIndex: record.index + 1};
       },
       validate(validation) {
         if (record && !cancelled) {
+          record.submitted = true;
           record.validation = Promise.all([record.validation, validation]);
           record.validation.catch(stop);
         }

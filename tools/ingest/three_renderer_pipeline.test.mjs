@@ -15,6 +15,7 @@ import {traa} from '../../upstream/three.js/examples/jsm/tsl/display/TRAANode.js
 import {ssr} from '../../upstream/three.js/examples/jsm/tsl/display/SSRNode.js';
 import {temporalReproject} from '../../upstream/three.js/examples/jsm/tsl/display/TemporalReprojectNode.js';
 import {recurrentDenoise} from '../../upstream/three.js/examples/jsm/tsl/display/RecurrentDenoiseNode.js';
+import {oitPass} from '../../upstream/three.js/examples/jsm/tsl/display/OITPassNode.js';
 
 const Renderer = createWebGPURendererClass(T), N = T.TSL;
 const drain = async renderer => { while (renderer._drain) await renderer._drain; };
@@ -72,6 +73,43 @@ function fixture(t, options = {}) {
   const mesh = new T.Mesh(new T.PlaneGeometry(2, 2), material); scene.add(mesh);
   return {renderer, device, canvas, configurations, scene, camera, material, mesh};
 }
+
+test('OIT shares standard conversions across matching draws and keeps independent material uniforms', async t => {
+  const {renderer, device, scene, camera, mesh} = fixture(t);
+  await renderer.init();
+  mesh.material = new T.MeshStandardMaterial();
+  scene.add(new T.HemisphereLight());
+  const layers = [.25, .625, .875].map((opacity, index) => {
+    const material = new T.MeshStandardMaterial({transparent: true, opacity});
+    const layer = new T.Mesh(mesh.geometry, material);
+    layer.position.z = (index + 1) * .1; scene.add(layer);
+    return material;
+  });
+  const oit = oitPass(scene, camera), ordinary = N.pass(scene, camera);
+  const pipeline = new T.RenderPipeline(renderer, oit);
+  const render = async node => {
+    pipeline.outputNode = node; pipeline.needsUpdate = true;
+    renderer._nodes.nodeFrame.update();
+    const before = new T.Material().id;
+    pipeline.render(); await drain(renderer);
+    return new T.Material().id - before - 1;
+  };
+  assert.equal(await render(oit), 2, 'one opaque conversion and one for all transparent draws');
+  const passes = commands(device).filter(p => p.draws?.length);
+  const transparent = passes.find(p => p.desc.colorAttachments.length === 2);
+  const depth = transparent.desc.depthStencilAttachment.view.texture;
+  assert.equal(passes[0].desc.depthStencilAttachment.view.texture, depth);
+  const draws = nativeDraws(device).filter(draw => draw.pipeline.fragment.targets.length === 2);
+  assert.equal(draws.length, layers.length);
+  for (const draw of draws) assert.equal(draw.pipeline.depthStencil.depthWriteEnabled, false);
+  const uniforms = draws.map(uniformWords);
+  for (const layer of layers) assert.equal(uniforms.filter(words => words.includes(layer.opacity)).length, 1);
+  assert.ok(layers.every(m => m.depthWrite));
+  assert.equal(renderer.getRenderObjectFunction(), null);
+  assert.equal(renderer.getMRT(), null);
+  assert.equal(await render(ordinary), 1, 'ordinary transparency needs its own output');
+  assert.equal(await render(oit), 0, 'returning to the original MRT reuses both conversions');
+});
 
 test('native PassNode renders a parented mesh alone with the accepted world transform', async t => {
   const {renderer, scene, mesh, material, camera, device} = fixture(t);
@@ -173,6 +211,39 @@ test('compatibility MRT uses material blending on all outputs without inspecting
   }
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /material blending will be used for all render targets/);
+});
+
+test('resizing a scene pass keeps uploaded vertex and index buffers until their last draw', async t => {
+  const {renderer, scene, mesh, camera, device} = fixture(t);
+  await renderer.init();
+  const pass = N.pass(scene, camera), pipeline = new T.RenderPipeline(renderer, pass.getTextureNode());
+  t.after(() => { pipeline.dispose(); pass.dispose(); });
+  const render = async scale => {
+    pass.setResolutionScale(scale);
+    renderer._nodes.nodeFrame.update(); pipeline.render();
+    await drain(renderer); await renderer.waitForGPU();
+    const draw = nativeDraws(device).findLast(draw => shader(draw).includes('pipelineSceneColor'));
+    return {position: draw.streams.get(0), index: draw.index.buffer};
+  };
+  const first = await render(1), {position} = mesh.geometry.attributes;
+  position.setX(0, -.25);
+  const second = await render(.5);
+  assert.equal(second.position, first.position, 'a CPU edit alone must not replace the uploaded view');
+  assert.equal(second.index, first.index);
+  assert.equal(new Float32Array(second.position.data)[0], -1);
+  assert.ok(!first.position.destroyed && !first.index.destroyed);
+
+  position.needsUpdate = true;
+  const third = await render(.75);
+  assert.equal(new Float32Array(third.position.data)[0], -.25);
+  assert.equal(third.index, first.index, 'independent index bytes remain resident');
+  assert.ok(!third.position.destroyed && !third.index.destroyed);
+  const submissions = device.submissions.length;
+  pass.setResolutionScale(.25);
+  renderer._nodes.nodeFrame.update(); pipeline.render();
+  await renderer.dispose();
+  assert.equal(device.submissions.length, submissions, 'the cancelled resize cannot submit');
+  assert.ok(first.position.destroyed && first.index.destroyed && third.position.destroyed);
 });
 
 test('queued RTT automatic size and resolution changes retain source output generations', async t => {

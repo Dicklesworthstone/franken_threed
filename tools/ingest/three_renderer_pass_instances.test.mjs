@@ -308,6 +308,51 @@ test(`queued ordinary geometry retains accepted vertex uploads and draw ranges (
   assert.equal(f.renderer._materialCaptureValues, 0);
 });
 
+for (const queued of [false, true])
+test(`alternating WebGL targets share captured vertices and indices until one draw changes (queued=${queued})`, async t => {
+  const f = await fixture(t), mesh = ordinaryMesh(f), {renderer, device} = f;
+  mesh.material = new T.ShaderMaterial({
+    vertexShader: 'void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'void main() { gl_FragColor = vec4(1.0); }'});
+  const a = new T.WebGLRenderTarget(16, 16), b = a.clone();
+  t.after(() => { a.dispose(); b.dispose(); mesh.material.dispose(); });
+  const draws = () => device.snapshots.flat().filter(draw => draw.streams.size);
+  const draw = target => { renderer.setRenderTarget(target); renderer.render(f.scene, f.camera); };
+  const {index, attributes: {position}} = mesh.geometry;
+  const before = [...position.array], indices = [...index.array];
+  draw(a);
+  position.array[1] = 99; index.array[1] = 3;
+  draw(b);
+  if (!queued) {
+    await drain(renderer);
+    draw(a); await drain(renderer);
+  }
+  position.array[0] = .75; position.addUpdateRange(0, 1); position.needsUpdate = true;
+  index.array[0] = 2; index.addUpdateRange(0, 1); index.needsUpdate = true;
+  draw(a);
+  await drain(renderer);
+  const packets = draws();
+  assert.equal(packets.length, queued ? 3 : 4);
+  const first = packets[0], changed = packets.at(-1);
+  const vertices = first.streams.get(0), elements = first.index.buffer;
+  for (const packet of packets.slice(1, -1)) {
+    assert.equal(packet.streams.get(0), vertices);
+    assert.equal(packet.index.buffer, elements);
+  }
+  for (const buffer of [vertices, elements, changed.streams.get(0), changed.index.buffer])
+    assert.equal(device.writes.filter(w => w.buffer === buffer).length, 1);
+  assert.deepEqual([...new Float32Array(changed.contents.get(changed.streams.get(0)).buffer)], [.75, ...before.slice(1)]);
+  assert.deepEqual([...new Uint16Array(changed.contents.get(changed.index.buffer).buffer)], [2, ...indices.slice(1)]);
+  assert.deepEqual([...new Float32Array(vertices.data)], before);
+  assert.deepEqual([...new Uint16Array(elements.data)], indices);
+  assert.equal(vertices.destroyed || elements.destroyed, false);
+  mesh.geometry.dispose();
+  assert.ok(vertices.destroyed && elements.destroyed);
+  draw(b); await drain(renderer);
+  const fresh = draws().at(-1);
+  assert.equal(new Float32Array(fresh.contents.get(fresh.streams.get(0)).buffer)[1], 99);
+});
+
 test('queued geometry retains partial index uploads, attribute selection and material groups', async t => {
   const f = await fixture(t), mesh = ordinaryMesh(f), geometry = mesh.geometry;
   const red = mesh.material, blue = new T.MeshBasicMaterial({color: new T.Color(.25, .5, .75), transparent: true});
@@ -1278,6 +1323,22 @@ test('hooks introduced after an ordinary capture run on original source objects 
   assert.equal(f.renderer._passInstances.pendingBytes, 0); assert.equal(f.renderer._materialCaptureValues, 0);
 });
 
+test('queued WebGL publishes matrices for projected render items before testing draw ranges', async t => {
+  const f = await fixture(t), mesh = ordinaryMesh(f), geometry = mesh.geometry;
+  const hidden = new T.MeshBasicMaterial({visible: false});
+  t.after(() => hidden.dispose());
+  geometry.addGroup(0, 3, 0); geometry.setDrawRange(9, 3);
+  const culled = new T.Mesh(geometry, mesh.material), unused = new T.Mesh(geometry, [hidden, mesh.material]);
+  culled.position.x = 100; f.scene.add(culled, unused);
+  mesh.scale.y = 2;
+  f.renderer.render(f.scene, f.camera);
+  assert.equal(mesh.modelViewMatrix.elements[14], -5);
+  assert.equal(mesh.normalMatrix.elements[4], .5);
+  for (const other of [culled, unused]) assert.ok(other.modelViewMatrix.equals(new T.Matrix4()));
+  await drain(f.renderer);
+  assert.equal(rigidPackets(f.device).length, 0);
+});
+
 for (const Type of [T.Mesh, T.LineSegments, T.Points])
 test(`queued ${Type.name} source programs consume the accepted model-view matrices`, async t => {
   const f = await fixture(t), material = new T.ShaderMaterial({
@@ -1290,12 +1351,18 @@ test(`queued ${Type.name} source programs consume the accepted model-view matric
   const expected = [], positions = [];
   for (const x of [.25, .75]) {
     object.geometry.attributes.position.array[0] = x; object.geometry.attributes.position.needsUpdate = true;
-    object.position.x = x; f.renderer.render(f.scene, f.camera);
-    expected.push(new T.Matrix4().multiplyMatrices(f.camera.matrixWorldInverse, object.matrixWorld).elements.map(Math.fround));
+    object.position.x = x; object.scale.y = 1 + x; f.renderer.render(f.scene, f.camera);
+    const mv = new T.Matrix4().multiplyMatrices(f.camera.matrixWorldInverse, object.matrixWorld);
+    assert.deepEqual(object.modelViewMatrix.elements, mv.elements);
+    assert.deepEqual(object.normalMatrix.elements, new T.Matrix3().getNormalMatrix(mv).elements);
+    expected.push(mv.elements.map(Math.fround));
     positions.push([...object.geometry.attributes.position.array]);
   }
+  object.modelViewMatrix.identity(); object.normalMatrix.identity();
   object.position.x = 90; object.updateMatrixWorld(); object.geometry.attributes.position.array.fill(90);
   await drain(f.renderer);
+  assert.ok(object.modelViewMatrix.equals(new T.Matrix4()));
+  assert.ok(object.normalMatrix.equals(new T.Matrix3()));
   const {reflection} = f.renderer._programSupport.compile(material, object).program;
   const offset = reflection.uniforms.find(uniform => uniform.name === 'modelViewMatrix').offset;
   const matrices = f.device.snapshots.flat().filter(draw => draw.streams.size)

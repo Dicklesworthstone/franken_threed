@@ -91,6 +91,62 @@ test(`reflecting a skinned mesh keeps both builders after ${ArrayType.name} join
   assert.equal(reflectionPasses(f.device).length, 2);
 });
 
+test('a generated 2D target allocates private depth at the selected mip without republishing color', async t => {
+  const {renderer} = fixture(t);
+  await renderer.init();
+  const {memory, memoryMap} = renderer.info;
+  for (const level of [0, 1]) {
+    const target = new T.RenderTarget(32, 16, {type: T.HalfFloatType, generateMipmaps: true});
+    const entry = renderer._targets.capture(target), version = target.texture.version, before = memory.texturesSize;
+    const select = mipLevel => {
+      renderer._targets.captureResolvePolicy(entry, {mipLevel});
+      assert.equal(renderer._targets.capture(target), entry);
+      assert.equal(target.texture.version, version + 1);
+      return entry.sourceTextures.depth;
+    };
+    const first = select(level);
+    assert.equal(memoryMap.get(first), level ? 512 : 2048);
+    assert.equal(memoryMap.get(target.texture), 5460);
+    const other = select(1 - level);
+    assert.notEqual(other, first);
+    assert.equal(select(level), first);
+    assert.equal(memory.texturesSize - before, 8020);
+    target.dispose();
+    // r186 only removes its currently selected depth image from Info.
+    assert.equal(memory.texturesSize - before, level ? 2048 : 512);
+    assert.ok(!memoryMap.has(first) && memoryMap.has(other));
+  }
+});
+
+test('mipmapped reflectors publish private depth and color versions on each queued resize', async t => {
+  const {renderer, mirror, camera, scene, device} = fixture(t, {generateMipmaps: true, bounces: false});
+  device.createRenderPipeline = desc => ({...desc, getBindGroupLayout: () => ({})});
+  await renderer.init();
+  renderer.render(scene, camera);
+  const base = mirror.reflector, target = base.renderTargets.get(base.virtualCameras.get(camera));
+  const {texture} = target, {memoryMap} = renderer.info;
+  const first = renderer._targets.capture(target), version = texture.version;
+  assert.equal(memoryMap.get(texture), Math.round(32 * 32 * 8 * 1.333));
+  assert.equal(target.depthTexture, null);
+  const depth = first.sourceTextures.depth;
+  assert.ok(depth.isDepthTexture && depth.renderTarget === target);
+  assert.equal(memoryMap.get(depth), 32 * 32 * 4);
+  renderer._nodes.nodeFrame.update();
+  renderer.render(scene, camera);
+  assert.equal(texture.version, version);
+  assert.equal(renderer._targets.capture(target), first);
+  renderer.setSize(48, 40, false);
+  renderer._nodes.nodeFrame.update();
+  renderer.render(scene, camera);
+  assert.equal(texture.version, version + 1);
+  assert.equal(memoryMap.has(depth), false);
+  const second = renderer._targets.capture(target).sourceTextures.depth;
+  assert.equal(memoryMap.get(second), 48 * 40 * 4);
+  await renderer.waitForGPU();
+  target.dispose();
+  assert.ok(!memoryMap.has(texture) && !memoryMap.has(second));
+});
+
 for (const samples of [0, 4]) test('queued native reflectors retain resized and per-camera targets, samples=' + samples, async t => {
   const f = fixture(t, {samples});
   await f.renderer.init();
