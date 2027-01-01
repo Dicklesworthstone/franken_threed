@@ -34,7 +34,7 @@ import {GpuCanvasError, GpuCanvasFrame} from './gpu_canvas.mjs';
 import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
 import {createThreeRendererCanvases} from './three_renderer_canvas.mjs';
 import {createGpuHdrCanvasRenderer} from './gpu_hdr_canvas.mjs';
-import {createGpuThreeScene, intersectsDaylightMesh} from './three_scene.mjs';
+import {createGpuThreeScene, createThreeProgramBackgroundBox, intersectsDaylightMesh} from './three_scene.mjs';
 import {createSurfaceLight, captureRoomLayout, captureRoomMasks, captureRoomSky, independentRoomSky, createFixtureCapture, createStudioFootprint, selectFixtures, isRoomPanel, isRoomProp, rememberPanelEmission, roomCandidate} from './gpu_surface_light.mjs';
 import {createThreeRenderTargets, inspectThreeRenderTargetMip, webGPUSampleCount} from './three_render_targets.mjs';
 import {createThreeRendererTransfers} from './three_renderer_transfers.mjs';
@@ -48,13 +48,13 @@ import {threeWebGPUStencilValue} from './three_program_stencil.mjs';
 import {registerThreePassState, getThreePassState, captureThreePassState, finishThreePassState, requiresThreePassCamera, getThreePassExcludedObjects, renderThreePassScene, withThreeComposerResize} from './three_pass_state.mjs';
 import {createThreeWebGLOutput} from './three_webgl_output.mjs';
 import {registerThreeGpuComputation} from './three_gpu_computation.mjs';
-import {createThreeProgramSupport} from './three_program.mjs';
+import {createThreeProgramSupport, threeProgramDFGLUT} from './three_program.mjs';
 import {createThreeProgramUniformSnapshots} from './three_program_uniform_snapshots.mjs';
 import {gpuProgramModule} from './gpu_program_modules.mjs';
-import {createThreeProgramPMREM} from './three_program_pmrem.mjs';
+import {createThreeProgramPMREM, pmremSourceComplete, pmremSourceKind} from './three_program_pmrem.mjs';
 import {hasThreeWebGLTextureResidency, webglTextureCacheKey} from './three_textures.mjs';
 import {createThreeProgramShadows, createThreeProgramShadowState} from './three_program_shadows.mjs';
-import {createThreeProgramTransmission} from './three_program_transmission.mjs';
+import {createThreeProgramTransmission, selectTransmissionTarget} from './three_program_transmission.mjs';
 import {withThreeCompute, yieldThreeCompilation} from './three_compute.mjs';
 import {createThreeNodePrograms, closeThreeNodeFreeSnapshot} from './three_node_program.mjs';
 import {inspectThreeMRT} from './three_node_passes.mjs';
@@ -221,6 +221,11 @@ function inspectorStub() {
 // A queued draw can predate both disposal and its first GPU allocation.
 // Forget its pixels immediately for new requests, but keep the accepted
 // upload alive until the last draw of that lifetime has been submitted.
+function releaseTextureUse(lifetime) {
+  if (lifetime && --lifetime.pending === 0 && lifetime.retired)
+    for (const release of lifetime.releases) release();
+}
+
 function rendererTextureHistory(webglInfo) {
   const watches = new WeakMap(), refs = new Set(), pending = new WeakMap();
   // WebGLTextures counts shared images at bind time. A disposed public
@@ -230,14 +235,18 @@ function rendererTextureHistory(webglInfo) {
     const image = lifetime.image;
     if (!image) return;
     lifetime.image = null;
-    if (--image.users === 0) {
+    image.users.delete(lifetime);
+    if (!image.users.size) {
       image.keys.delete(image.key);
       if (image.memoryMap === webglInfo.memoryMap) webglInfo.memory.textures--;
     }
   }
-  function projectImage(source, key, version, sourceVersion) {
+  function projectImage(source, key, version, sourceVersion, input) {
     if (this.retired || !version || this.imageVersion === version) return false;
     this.imageVersion = version;
+    return bindImage(this, source, key, sourceVersion, input);
+  }
+  function bindImage(lifetime, source, key, sourceVersion, input) {
     let keys = images.get(source);
     if (!keys) images.set(source, keys = new Map());
     let image = keys.get(key);
@@ -245,21 +254,28 @@ function rendererTextureHistory(webglInfo) {
     // compete for one Source.version even though they store distinct texels.
     const upload = !image || keys.sourceVersion !== sourceVersion;
     keys.sourceVersion = sourceVersion;
-    if (image && this.image === image) return upload;
-    releaseImage(this);
+    if (image && lifetime.image === image) return upload;
+    releaseImage(lifetime);
     if (!image) {
-      image = {keys, key, users: 0, memoryMap: webglInfo.memoryMap};
+      image = {keys, key, users: new Set(), memoryMap: webglInfo.memoryMap};
       keys.set(key, image);
       webglInfo.memory.textures++;
+    } else if (!upload && input) {
+      // A clone binds an existing Source without uploading pixels. Hold
+      // one live owner until the queued bind takes its own GPU reference,
+      // even if other aliases are disposed before either draw submits.
+      input.previousOwner = image.users.values().next().value;
+      input.previousOwner.pending++;
     }
-    image.users++;
-    this.image = image;
+    image.users.add(lifetime);
+    lifetime.image = image;
     return upload;
   }
   const collected = new FinalizationRegistry(lifetime => {
     refs.delete(lifetime.ref);
     releaseImage(lifetime);
-    for (const release of lifetime.releases) release();
+    lifetime.retired = true;
+    if (!lifetime.pending) for (const release of lifetime.releases) release();
   });
   function retire() {
     const lifetime = watches.get(this);
@@ -271,6 +287,7 @@ function rendererTextureHistory(webglInfo) {
     // A retired entry may supply that history, never its pixels.
     lifetime.retired = true;
     releaseImage(lifetime);
+    if (lifetime.depth) this.depthTexture?.dispose();
     if (!lifetime.pending) for (const release of lifetime.releases) release();
   }
   function watch(texture) {
@@ -322,19 +339,44 @@ function rendererTextureHistory(webglInfo) {
   }
   const maps = new PanelHistory(), skies = new LightingHistory(), shapes = new WeakMap();
   const textures = {watchMap: watch, bindings: new Map()};
-  return {maps, skies, shapes, pending, watch, textures, dispose() {
-    textures.owner?.dispose();
-    textures.bindings.clear();
-    for (const ref of refs) {
-      const texture = ref.deref();
-      if (texture) {
-        releaseImage(watches.get(texture));
-        texture.removeEventListener('dispose', retire);
+  return {maps, skies, shapes, pending, watch, textures,
+    projectTexture(texture, frame) {
+      const lifetime = watch(texture);
+      const version = texture.version;
+      if (lifetime.imageVersion !== version)
+        lifetime.projectImage(texture.source, webglTextureCacheKey(texture), version, texture.source.version);
+      // A queued bind belongs to this disposal epoch, even when the same
+      // Texture has been disposed and reused before the first submission.
+      if (frame && !frame.textureLifetimes?.has(texture)) {
+        (frame.textureLifetimes ??= new Map()).set(texture, lifetime);
+        lifetime.pending++;
       }
-      collected.unregister(ref);
-    }
-    refs.clear();
-  }};
+    },
+    // r186 counts the color attachment even when WebGPU only writes depth.
+    // setupDepthTexture uses setTexture2D for a planar map, but allocates
+    // cube depth directly, outside WebGLTextures' public image counter.
+    projectTarget(target) {
+      const lifetime = watch(target);
+      bindImage(lifetime, target, 0);
+      if (target.depthTexture) {
+        lifetime.depth = true;
+        if (!target.isWebGLCubeRenderTarget) bindImage(watch(target.depthTexture), target.depthTexture, 0);
+      }
+    },
+    releaseTarget(target) { retire.call(target); },
+    dispose() {
+      textures.owner?.dispose();
+      textures.bindings.clear();
+      for (const ref of refs) {
+        const texture = ref.deref();
+        if (texture) {
+          releaseImage(watches.get(texture));
+          texture.removeEventListener('dispose', retire);
+        }
+        collected.unregister(ref);
+      }
+      refs.clear();
+    }};
 }
 
 // Different renderer facades can import the same wasm-bindgen module. Serialize
@@ -727,7 +769,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     const shadowOn = explicitShadowOn || stagingShadowOn;
     const csm3Tag = usesCsm3Shadow(scene, explicitShadowOn, backgroundState) ? ':csm3' : '';
     const revZTag = renderer._internalReversedZ && !backgroundState?.nativeSceneProfile ? ':revz' : '';
-    return `${isScene && scene.fog ? 1 : 0}${env}${background ? 1 : 0}${shadowOn ? 1 : 0}${renderer._needsGlobalClipping?.() ? 1 : 0}${csm3Tag}${revZTag}${backgroundState?.clustered ? ':clusters' : ''}${backgroundState?.spotLayers ? ':spots' : ''}`;
+    return `${isScene && scene.fog ? 1 : 0}${env}${background ? 1 : 0}${shadowOn ? 1 : 0}${renderer._needsGlobalClipping?.(backgroundState) ? 1 : 0}${csm3Tag}${revZTag}${backgroundState?.clustered ? ':clusters' : ''}${backgroundState?.spotLayers ? ':spots' : ''}`;
   }
   /** Collect subtrees hidden (visible === false) at render-call time for offscreen
    * WebGL target passes (e.g. Reflector/Refractor/CubeCamera) so hidden self-sampling
@@ -886,7 +928,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           for (const [scene, key] of wanted) {
             const passOptions = root === scene ? destination._preparationOptions : undefined;
             const overrideMaterial = passOptions ? passOptions.overrideMaterial : scene.isScene === true ? scene.overrideMaterial : null;
-            const clipping = needsClipping(scene, overrideMaterial, passOptions?.nodeFrame, passOptions?.materialFrame, passOptions?.excludedObjects) || owner._needsGlobalClipping?.() === true;
+            const clipping = needsClipping(scene, overrideMaterial, passOptions?.nodeFrame, passOptions?.materialFrame, passOptions?.excludedObjects) || owner._needsGlobalClipping?.(passOptions?.backgroundState) === true;
             const previous = entries.get(scene);
             const glRows = destination === owner ? owner._glHistoryRows(owner._hdr, passOptions?.canvasFrameToken ?? null) : glTargetRows;
             // Only warm the active canvas layout. Real draws look up exact
@@ -997,7 +1039,11 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
                 ...(destination !== owner || owner._hdr || !owner._shaderEncodedOutput ? {} : {outputTransfer: 'srgb'})},
               textureTransforms: true, alphaMaps: true,
               // ShaderMaterial programs (WebGLRenderer semantics) on the WebGL surface.
-              program: owner._shaderEncodedOutput && (destination !== owner || !owner._hdr || owner._hdrVisualPreset) ? destination._programSupport ??= createThreeProgramSupport({three: THREE, pmrem: createThreeProgramPMREM, shadows: createThreeProgramShadows, transmission: createThreeProgramTransmission,
+              program: owner._shaderEncodedOutput && (destination !== owner || !owner._hdr || owner._hdrVisualPreset) ? destination._programSupport ??= createThreeProgramSupport({three: THREE,
+                pmrem: ({three, device, bindingOf}) => (owner._webglPMREM ??= createThreeProgramPMREM({three, device,
+                  recorded: (texture, generate, cube) => owner._programFrame?.[cube ? 'cubeMaps' : 'pmrem']?.get(texture) ??
+                    (generate && owner._recordWebGLEnvironment(null, texture, cube))})).forScene(bindingOf),
+                shadows: createThreeProgramShadows, transmission: createThreeProgramTransmission,
                 prepared: classOptions.pretranslatedShaders,
                 shadowState: owner._programShadowState ??= createThreeProgramShadowState({three: THREE}),
                 instanceMorphTexture: texture => owner._registerInstanceMorphTexture(texture),
@@ -1420,7 +1466,11 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       this._materialCaptureValues = 0;
       if (forwardStudio || sharedWebGLMaps) {
         const history = this._textureHistory = rendererTextureHistory(webgl && this.info);
-        if (sharedWebGLMaps) history.textures.webglInfo = this.info;
+        if (sharedWebGLMaps) {
+          history.textures.webglInfo = this.info;
+          this._passInstances.history.watchTexture = history.watch;
+          history.textures.watchMap = t => this._programFrame?.textureLifetimes?.get(t) ?? history.watch(t);
+        }
         if (forwardStudio) {
           this._roomShapes = history.shapes;
           this._roomMaps = history.maps;
@@ -1773,6 +1823,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       // Synchronous WebGL PMREM captures can precede device acquisition. Bind
       // their accepted geometry histories before any renderer bridge uploads.
       this._passSnapshots.bindDevice(this._device);
+      if (webgl) this._passInstances.history.device = this._device;
       if (this._governor.enabled && !forwardStudio) {
         if (this._timestamps.supported) {
           this._governorQueries = createThreeTimestampQueries({getDevice: () => this._device,
@@ -3886,13 +3937,18 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     _captureMaterialFrame({scene, camera, nodeFrame, overrideMaterial, selectionOnly = false, copyMaterialValues = false}) {
       const captured = captureThreeMaterialState(THREE, scene, {nodeFrame, overrideMaterial, camera, selectionOnly, copyMaterialValues, allowInstances: selectionOnly,
         closeNodeFree: closeThreeNodeFreeSnapshot,
-        allowEmpty: selectionOnly, maxNodes: sceneLimits.maxNodes ?? 16384, maxMaterials: maxBindings,
+        allowEmpty: selectionOnly, allowDeformations: selectionOnly, maxNodes: sceneLimits.maxNodes ?? 16384, maxMaterials: maxBindings,
         maxValues: MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues});
       if (captured) this._materialCaptureValues += captured.values;
       return captured;
     }
     _releaseRequest(request) {
       request._captureWebglForDefer = null;
+      const textures = request.programFrame?.textureLifetimes;
+      if (textures) {
+        for (const lifetime of textures.values()) releaseTextureUse(lifetime);
+        textures.clear();
+      }
       if (request.lightValues) { this._materialCaptureValues -= request.lightValues; request.lightValues = 0; }
       finishThreePassState(request.programFrame?.passState, {render: false});
       request.releaseFramebuffer?.(); request.releaseFramebuffer = null;
@@ -3932,10 +3988,10 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     _releaseDataMaps(materialFrame, programFrame) {
       const inputs = materialFrame.dataMaps;
       if (!inputs) return;
-      for (const [texture, {publication}] of inputs) {
+      for (const [texture, {publication, previousOwner}] of inputs) {
         const lifetime = publication.lifetime;
-        if (lifetime && --lifetime.pending === 0 && lifetime.retired)
-          for (const release of lifetime.releases) release();
+        releaseTextureUse(previousOwner);
+        releaseTextureUse(lifetime);
         if (--publication.pending === 0) {
           if (publication.retryUpload && !lifetime.retired && this._pendingDataMaps.get(texture) === publication) {
             // Source pixels precede onUpdate. Keep the charged bytes until a
@@ -3997,6 +4053,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         if (request.materialFrame?.shadowFrame?.preparation()) return this._defer(request);
         if (captured?.textureOwner?.preparation(captured.textureUses, true)) return this._defer(request);
         this._submit(request);
+        request.snapshot?.projectMesh?.(this._passInstances.history);
         request.materialFrame?.instanceFrame?.publishMatrices();
         trackCanvasOutput(this, request, false);
         request.materialFrame?.instanceFrame?.publishLod(); request.materialFrame?.shadowFrame?.publish(); this._releaseRequest(request);
@@ -4029,9 +4086,11 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         camera = webglSourceCamera;
         this._dropInstanceFrame(materialFrame, programFrame);
       }
-      // An empty captured pass updated its matrices at acceptance. Walking the
-      // live root here would also update children added while it was queued.
-      if (materialFrame?.instanceFrame && !materialFrame.objects.size) matricesUpdated = true;
+      // An empty or animated captured pass already updated its matrices at
+      // acceptance. A second walk would overwrite later bind matrices and
+      // update children added while the pass was queued.
+      if (materialFrame?.instanceFrame && (!materialFrame.objects.size ||
+          materialFrame.instanceFrame.deformations?.size)) matricesUpdated = true;
       if (initializeOutputDepth) {
         this._targets.assertCurrent(initializeOutputDepth);
         if (this._targetDepthInitialized.has(initializeOutputDepth)) return;
@@ -4440,10 +4499,31 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       if (forwardStudio && (request.destination !== this || (this._shaderEncodedOutput
         ? this._webglVisualReason(this._toneMapping(request.programFrame?.toneMapping ?? this.toneMapping))
         : !this._usesVisualPipelineCanvas()))) return;
+      // r186 filters ordinary images once until disposal. Only the first
+      // bake reads the source, even if needsUpdate is set on a warm draw.
+      let environments;
+      if (sharedWebGLMaps && request.programFrame && !request.clearOnly && !frame.shadowOnly &&
+          (request.destination !== this || !request.hdr || this._hdrVisualPreset)) {
+        const sky = request.backgroundState, source = frame.instanceFrame?.firstEnvironment;
+        if (sky?.background?.isTexture) {
+          const cache = sky.backgroundBlurriness > 0 ? this._webglEnvironments : this._webglCubes;
+          if (!cache.has(sky.background)) (environments ??= new Set()).add(sky.background);
+        }
+        if (source && !(frame.instanceFrame.convertPanorama ? this._webglCubes : this._webglEnvironments).has(source))
+          (environments ??= new Set()).add(source);
+      }
       const inputs = captureThreeDataMaps(THREE, frame, request.nodeFrame, this._pendingDataMaps,
         (sceneLimits.texture?.maxTextureBytes ?? 1024 * 1024 * 1024) - this._dataMapBytes, this._shaderEncodedOutput,
-        this._textureHistory.textures.owner?.publishedMapSource);
-      if (sharedWebGLMaps) return this._retainDataMaps(request, inputs);
+        this._textureHistory.textures.owner?.publishedMapSource, environments);
+      if (sharedWebGLMaps) {
+        if (frame.shadowFrame?.cutoutMaps) {
+          frame.shadowFrame.publish(this._textureHistory.projectTarget);
+          // Projection removes every sampled image from this set. Never
+          // publish, decode or upload the remaining culled versions.
+          for (const texture of frame.shadowFrame.cutoutMaps) inputs?.delete(texture);
+        }
+        return this._retainDataMaps(request, inputs);
+      }
       const background = request.backgroundState, sky = background?.background;
       let profile = background?.roomProfile;
       if (profile === undefined) profile = this._dispatcher?.entry(request.scene)?.room ?? undefined;
@@ -4498,8 +4578,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         }
         // Publish the ordinary source transform at admission. Later draws
         // update their private matrices without rewinding this public value.
-        for (const [texture, {publication}] of inputs) {
-          if (texture.matrixAutoUpdate === true) texture.updateMatrix();
+        for (const [texture, {publication, environment}] of inputs) {
+          if (!environment && !texture.isCubeTexture && texture.matrixAutoUpdate === true) texture.updateMatrix();
           if (!publication.external || publication.pending !== 1) continue;
           const {width, height, kind} = publication.external;
           // Keep the decoded bitmap upload convention when the public input
@@ -4541,6 +4621,9 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           request._captureWebglForDefer = null;
           capture();
         }
+        if (this._shaderEncodedOutput && this.shadowMap.enabled && !request.clearOnly &&
+            !request.snapshot && !request.materialFrame && request.captureCameras)
+          this._captureShadowFrame(request, sharedWebGLMaps);
         // A loader can publish or remove a panorama before setup resumes.
         // The same selection must drive the bridge key, IBL and shader paths.
         // Keep WebGL's optional sky borrowing distinct from a native null.
@@ -4549,7 +4632,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           const {environment, environmentIntensity, environmentRotation: r, fog} = scene;
           const webglScene = Object.freeze({...backgroundState, environment, environmentIntensity, fog, overrideMaterial,
             environmentRotation: r?.isEuler ? new THREE.Euler(r.x, r.y, r.z, r.order) : r});
-          request.backgroundState = Object.freeze({...backgroundState, webglScene});
+          request.backgroundState = Object.freeze({...backgroundState, webglScene,
+            webglClipping: request.materialFrame.shadowFrame?.webglClipping});
         }
         // Draw hooks keep their live objects. WebGL selects lights before
         // those hooks, even when a hook prevents a full instance snapshot.
@@ -4594,11 +4678,66 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       // A rejected frame cannot publish a new lighting texture version.
       this._captureTextureInputs(request);
       if (this._shaderEncodedOutput && request.programFrame && !request.clearOnly && !request.materialFrame?.shadowOnly) {
+        const {programFrame, backgroundState, materialFrame} = request;
+        if (materialFrame?.shadowFrame?.settings.projectedShadows)
+          materialFrame.shadowFrame.publish(sharedWebGLMaps ? this._textureHistory.projectTarget : undefined,
+            this._passInstances.history.projectGeometry);
+        const programs = request.destination !== this || !request.hdr || this._hdrVisualPreset;
+        // WebGLBackground resolves its cube before the scene reset. A
+        // material's first conversion follows the reset, so its last face
+        // or GGX draw remains visible alongside the application draws.
+        const background = programs && backgroundState?.background;
+        const rawCube = background?.isCubeTexture && !(backgroundState.backgroundBlurriness > 0);
+        const sky = background?.isTexture && (rawCube || background.mapping === THREE.CubeUVReflectionMapping ||
+          this._recordWebGLEnvironment(programFrame, background, !(backgroundState.backgroundBlurriness > 0)));
+        if (sky) this._webglSkyBox();
+        if (rawCube && sharedWebGLMaps) {
+          if (materialFrame?.dataMaps?.get(background)?.environment)
+            this._acceptDataUploads(materialFrame.dataMaps, background);
+          else if (!materialFrame?.dataMaps?.has(background) && !background.isRenderTargetTexture &&
+              background.version > 0 && pmremSourceComplete(THREE, background))
+            this._textureHistory.projectTexture(background, programFrame);
+        }
         if (request.materialFrame?.dataMaps) {
           this._countWebGLRender(request.programFrame);
           this._acceptDataUploads(request.materialFrame.dataMaps);
         }
-        this._countWebGLRender(request.programFrame, request.materialFrame?.instanceFrame?.primitives);
+        const instances = materialFrame?.instanceFrame;
+        if (sharedWebGLMaps) instances?.projectDeformationTextures(this._textureHistory, programFrame);
+        if (programs && instances?.transmission && instances.primitives)
+          selectTransmissionTarget(THREE, this, request.scene, request.camera);
+        const environment = instances?.firstEnvironment;
+        let boxes = instances?.transmission ? 2 : 1, preceding = instances?.shadowPrimitives;
+        if (programs && environment) {
+          this._countWebGLRender(programFrame);
+          const before = instances.beforeEnvironment;
+          if (before?.dfg) threeProgramDFGLUT(THREE);
+          const epoch = this._webglInfoEpoch;
+          this._recordWebGLEnvironment(programFrame, environment, instances.convertPanorama);
+          // The first material follows shadows and the background. A
+          // nested render can reset both, including in a transmission pass.
+          if (epoch !== this._webglInfoEpoch) {
+            boxes--; preceding = null;
+            if (before) programFrame.infoPartial = before;
+          }
+        }
+        if (sharedWebGLMaps && programs && instances?.directCubes)
+          for (const cube of instances.directCubes)
+            if (!materialFrame.dataMaps?.has(cube) && cube.version > 0 && !cube.isRenderTargetTexture && pmremSourceKind(THREE, cube) === 'cube' &&
+                pmremSourceComplete(THREE, cube)) this._textureHistory.projectTexture(cube, programFrame);
+        // r186 setProgram lazily constructs the shared DFG texture while
+        // assigning UniformsLib.envmap. Its UUID is observable at return.
+        if (programs && instances?.dfgLut) {
+          const dfg = threeProgramDFGLUT(THREE);
+          if (sharedWebGLMaps && (instances.standardLighting || instances.transmission))
+            this._textureHistory.projectTexture(dfg);
+        }
+        const primitives = instances?.primitives ?? request.snapshot?.projectMesh?.(this._passInstances.history);
+        // A ready cube-UV background adds the r186 background box to the
+        // opaque list. The later replay already includes this same draw.
+        if (sky) preceding = {...preceding, calls: boxes + (preceding?.calls ?? 0),
+          triangles: 12 * boxes + (preceding?.triangles ?? 0)};
+        this._countWebGLRender(programFrame, primitives, false, preceding);
       }
       request.materialFrame?.instanceFrame?.publishMatrices();
       if (request.framebufferCopy) this._canvasOutputs?.clear();
@@ -5353,6 +5492,16 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
       this.isWebGLRenderer = true;
       this.info.render.frame = 0;
       this._webglInfoEpoch = 0;
+      this._webglEnvironments = new Map();
+      this._webglCubes = new Map();
+      this._releaseEnvironment = ({target}) => {
+        for (const cache of [this._webglEnvironments, this._webglCubes]) {
+          const packet = cache.get(target);
+          if (packet) this._textureHistory?.releaseTarget(packet.target);
+          cache.delete(target);
+        }
+        target.removeEventListener('dispose', this._releaseEnvironment);
+      };
       const {info} = this, reset = info.reset;
       const activeFrame = () => this._programFrame?.infoFrame ?? this._programFrame;
       info.reset = () => {
@@ -5362,6 +5511,10 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
         reset.call(info);
       };
       info.update = (count, mode, instances) => updateWebGLInfo(THREE, info.render, count, mode, instances);
+      this._passInstances.history.pendingEnvironment = (source, cube) =>
+        !(this.sortObjects && this._opaqueSort) && !source.isRenderTargetTexture &&
+        !(cube ? this._webglCubes : this._webglEnvironments).has(source) &&
+        (cube ? pmremSourceKind(THREE, source) === 'equirect' : pmremSourceKind(THREE, source) !== 'direct');
       this._passInstances.history.canCaptureUploads = () => this._programFrame?.canCaptureUploads === true;
       this._passInstances.history.observeRender = (primitives, opaque) => {
         const frame = activeFrame();
@@ -5493,17 +5646,27 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
     }
     _release(dispose) {
       dispose(() => this._webglOutput?.dispose());
+      for (const cache of [this._webglEnvironments, this._webglCubes]) {
+        for (const source of cache.keys()) source.removeEventListener('dispose', this._releaseEnvironment);
+        cache.clear();
+      }
+      this._backgroundBox = null;
+      dispose(() => this._webglPMREM?.dispose());
+      this._webglPMREM = null;
+      dispose(() => this._pmremRecorder?.dispose());
+      this._pmremRecorder = null;
       super._release(dispose);
     }
-    _acceptDataUploads(inputs) {
+    _acceptDataUploads(inputs, environment = null) {
       // The queued owner has independent bytes and ranges. WebGL callbacks
       // may immediately release them or start writing the next version.
       for (const [texture, input] of inputs) {
+        if (environment ? texture !== environment : input.environment) continue;
         const {view, publication, onUpdate} = input;
         const lifetime = publication.lifetime;
         if (publication.retryUpload) { publication.retryUpload = false; continue; }
         if (publication.pending !== 1 || publication.resident || !view.version || lifetime.imageVersion === view.version) continue;
-        const upload = lifetime.projectImage(publication.source, webglTextureCacheKey(view), view.version, view.source.version);
+        const upload = lifetime.projectImage(publication.source, webglTextureCacheKey(view), view.version, view.source.version, input);
         if (!upload || !onUpdate) continue;
         if (publication.writes.length) {
           texture.clearUpdateRanges();
@@ -5515,15 +5678,117 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
           // have released any of those arrays before a later map throws.
           for (const accepted of inputs.values()) {
             const {publication: earlier, view} = accepted;
-            if (earlier.pending === 1 && view.isDataTexture && view.version && !earlier.resident)
+            if (earlier.pending === 1 && earlier.lifetime.imageVersion === view.version &&
+                (view.isDataTexture || view.isCubeTexture) && view.version && !earlier.resident)
               earlier.retryUpload = true;
-            if (accepted === input) break;
           }
           throw error;
         }
         // r186 acknowledges Source.version before the callback, Texture.version after.
         lifetime.imageVersion = publication.version = view.version = texture.version;
       }
+    }
+    _webglSkyBox() {
+      const box = this._backgroundBox ??= createThreeProgramBackgroundBox(THREE);
+      this._passInstances.history.projectGeometry(box.geometry);
+      return box;
+    }
+    _captureShadowFrame(request, sharedWebGLMaps) {
+      const {scene, camera, programFrame, sortState} = request;
+      if (!scene.isScene || camera.isArrayCamera || request.overrideMaterial ||
+          sortState?.opaqueSort || sortState?.transparentSort) return;
+      const budget = MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues;
+      const frame = captureThreeMaterialState(THREE, scene, {camera, selectionOnly: true,
+        copyMaterialValues: true, allowInstances: true, allowDeformations: true, allowEmpty: true,
+        maxNodes: classOptions.scene?.maxNodes ?? 16384, maxMaterials: classOptions.maxBindings ?? 16384, maxValues: budget});
+      if (!frame?.cameraSafe()) return;
+      let shadows;
+      try {
+        shadows = this._passShadows.inspect(scene, frame, this.shadowMap, {projection: this._programShadowState, sharedWebGLMaps, programFrame,
+          camera, pixelRatio: this._pixelRatio,
+          maxValues: budget - frame.values, maxTextureSize: this._device?.limits.maxTextureDimension2D ?? 8192,
+          reversedDepth: this.reversedDepthBuffer === true, clipping: this._clippingControls});
+      } catch (error) {
+        if (error.code === 'F3D_RENDERER_UNSUPPORTED') return;
+        throw error;
+      }
+      if (!shadows) return;
+      if (scene.matrixWorldAutoUpdate) scene.updateMatrixWorld();
+      if (camera.parent === null && camera.matrixWorldAutoUpdate) camera.updateMatrixWorld();
+      const view = captureThreeCamera(THREE, camera);
+      const instances = this._passInstances.capture(scene, view, frame, {
+        maxValues: budget - frame.values - shadows.values, sortObjects: sortState?.sortObjects, required: false,
+        selectShadowCasters: shadows.selectCasters, reserveShadowTargets: shadows.reserveTargets});
+      if (!instances) return;
+      request.materialFrame = frame;
+      frame.instanceFrame = instances;
+      frame.values += shadows.values + instances.values;
+      this._materialCaptureValues += frame.values;
+      frame.shadowFrame = shadows.capture(instances, view);
+      request.matricesUpdated = true;
+      request.webglSourceCamera = camera;
+      request.camera = view;
+      Object.assign(programFrame, {cameraSource: camera, cameraSnapshot: view,
+        shadowMap: frame.shadowFrame.settings, shadowMapType: frame.shadowFrame.settings.type});
+    }
+    _recordWebGLEnvironment(frame, source, cube = false) {
+      if (!source?.isTexture || source.isRenderTargetTexture) return;
+      const kind = pmremSourceKind(THREE, source);
+      if (cube ? kind !== 'equirect' : kind === 'direct') return;
+      const environments = cube ? this._webglCubes : this._webglEnvironments;
+      let packet = environments.get(source);
+      if (!packet) {
+        if (!pmremSourceComplete(THREE, source)) return;
+        const recorder = this._pmremRecorder ??= createThreeProgramPMREM({three: THREE});
+        const input = frame?.dataMaps?.get(source);
+        // The first face uploads with WebGLCubeRenderTarget's temporary
+        // minFilter. Restoring the public property does not change the
+        // uploaded sampler until the source requests another version.
+        if (cube) {
+          packet = recorder.recordCube(source, input?.environment ? () => {
+            input.view.minFilter = source.minFilter;
+            this._acceptDataUploads(frame.dataMaps, source);
+          } : undefined);
+        } else {
+          packet = recorder.recordTexture(source);
+          if (input?.environment) this._acceptDataUploads(frame.dataMaps, source);
+        }
+        environments.set(source, packet);
+        source.addEventListener('dispose', this._releaseEnvironment);
+        const history = this._textureHistory?.textures.webglInfo && this._textureHistory;
+        if (!input) history?.projectTexture(source, frame);
+        for (const draw of packet.draws) {
+          // Managed sources use the actual versioned binding, including
+          // when the sky and lighting sample the same image.
+          if (input) {
+            const slot = draw.textures.indexOf(source);
+            if (slot !== -1) draw.samplers[slot] = null;
+          }
+          // fromEquirectangularTexture disposes its temporary box.
+          if (!cube) this._passInstances.history.projectGeometry(draw.geometry);
+          history?.projectTarget(draw.target);
+        }
+        packet.lifetime = history?.watch(packet.target);
+        // A mixed list or compile() can first resolve the environment in
+        // preparation. Share its recording without replaying source counts.
+        if (!frame) return packet;
+        // These are the retained generator's actual nested render calls.
+        // GPU submission and completion never publish them a second time.
+        for (const draw of packet.draws)
+          this._countWebGLRender({}, {calls: 1, triangles: (draw.geometry.index?.count ?? draw.geometry.attributes.position.count) / 3});
+        if (frame.infoEpoch !== undefined) frame.infoEpoch = this._webglInfoEpoch;
+      }
+      const field = cube ? 'cubeMaps' : 'pmrem';
+      if (frame && !frame[field]?.has(source)) {
+        (frame[field] ??= new Map()).set(source, packet);
+        // Source disposal releases its public target immediately. A warm
+        // draw already queued with that target must never rebake it.
+        if (packet.lifetime) {
+          (frame.textureLifetimes ??= new Map()).set(packet.target, packet.lifetime);
+          packet.lifetime.pending++;
+        }
+      }
+      return packet;
     }
     _countWebGLRender(frame, primitives, partial = false, opaque = null) {
       // Reset once per source projection, including empty scenes. A renderer
@@ -5549,7 +5814,7 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
       if (partial) frame.infoPartial = {calls, triangles, lines, points};
       else frame.infoCounted = true;
     }
-    _needsGlobalClipping() { return this.clippingPlanes.length > 0; }
+    _needsGlobalClipping(state) { return (state?.webglClipping?.planes ?? this.clippingPlanes).length > 0; }
     _beforeRender() {
       this._clippingControls.planes = this.clippingPlanes;
       this._clippingControls.localClippingEnabled = this.localClippingEnabled;

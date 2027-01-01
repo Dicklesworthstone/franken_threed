@@ -578,6 +578,16 @@ function preferDirectDraws(draws,depth){
   return elements*2<depth.width*depth.height;
 }
 
+export function createThreeProgramBackgroundBox(three){
+  const shader=three.ShaderLib.backgroundCube;
+  const box=new three.Mesh(new three.BoxGeometry(1,1,1),new three.ShaderMaterial({name:'BackgroundCubeMaterial',uniforms:three.UniformsUtils.clone(shader.uniforms),
+    vertexShader:shader.vertexShader,fragmentShader:shader.fragmentShader,side:three.BackSide,depthTest:false,depthWrite:false,fog:false,allowOverride:false}));
+  box.geometry.deleteAttribute('normal');box.geometry.deleteAttribute('uv');
+  box.onBeforeRender=function(renderer,scene,camera){this.matrixWorld.copyPosition(camera.matrixWorld);};
+  Object.defineProperty(box.material,'envMap',{get(){return this.uniforms.envMap.value;}});
+  return box;
+}
+
 export async function createGpuThreeScene(device,scene,{
   three, textures=new Map(), autoTextures=true, texture:textureOptions={}, textureState={}, renderer:renderOptions={}, geometry:geometryOptions={},
   maxNodes=16384,maxGeometries=256,maxBindings=1024,maxGeometryBytes=128*1024*1024,sortObjects=true,
@@ -868,7 +878,7 @@ export async function createGpuThreeScene(device,scene,{
   const pendingDeformations=new Set(),deformationLifetime=new AbortController();
   // The camera's scenes share residency, but each keeps its own bindings.
   // Leave a prior bridge's set intact until its replacement succeeds.
-  let textureOwner=textureState.owner,textureScan=null,frameTextures=null;
+  let textureOwner=textureState.owner,textureScan=null,shadowMoments=null,frameTextures=null;
   const bridgeTextures=textureState.bindings;
   let retainedTextures=new Set(),usingTextures=false;
   if(bridgeTextures)for(const [prepared,owned] of bridgeTextures)if(prepared.scene===root)retainedTextures=owned;
@@ -1123,7 +1133,8 @@ export async function createGpuThreeScene(device,scene,{
     // Captured effect passes retain the source morph-atlas generation and bone
     // palette. ShaderLib consumes those accepted inputs directly; rebuilding
     // deformation from later CPU attributes would lose source upload history.
-    if(programRoute()&&passMaterialFrame?.instanceFrame?.deformations?.has(object))programDeformed.add(object);
+    const captured=passMaterialFrame?.instanceFrame;
+    if(programRoute()&&captured?.programDeformation&&captured.deformations.has(object))programDeformed.add(object);
     if(!(g instanceof three.BufferGeometry))fail('GEOMETRY','Expected source BufferGeometry');
     // InstancedBufferGeometry (renderInstances over geometry.instanceCount) draws through programs.
     if(view.isInstancedBufferGeometry){
@@ -1391,6 +1402,9 @@ export async function createGpuThreeScene(device,scene,{
     // A single ordinary directional light can still need the two moment
     // filters. The fixed depth-comparison path cannot represent VSM.
     if(three.VSMShadowMap!==undefined && shadowControls().type===three.VSMShadowMap)return true;
+    // A captured frame can be the first writer. Even after removing the
+    // fog or map that selected ShaderLib, a frozen receiver still reads it.
+    if(lights.some(o=>o.shadow?.map&&programSupport.shadowBinding?.(o.shadow.map.depthTexture)))return true;
     // Probe lighting selects ShaderLib even when a single shadow map could use
     // the fixed path. Decide ownership before render's preparation check so a
     // probe added to an already prepared shadow scene can transition safely.
@@ -1398,7 +1412,10 @@ export async function createGpuThreeScene(device,scene,{
     for(const o of selected)if(o.isLightProbe)return true;
     // The native single-map owner derives casters from color bindings. With an
     // override, preserve the ORIGINAL shadow materials through the program owner.
-    if(passOverride!==null||programShadowSticky||lights.length>1||programToneMapping()||programDepthMode()||nodes.some(o=>o.castShadow&&
+    // ShadowMaterial already requires ShaderLib. Discovering that in the color
+    // scan would allocate a trial light and the DFG lookup ahead of the map.
+    if(passOverride!==null||programShadowSticky||lights.length>1||programToneMapping()||programDepthMode()||nodes.some(o=>
+      o.receiveShadow&&o.isMesh&&sourceMaterials(o).some(m=>m?.isShadowMaterial)||o.castShadow&&
       (o.isLine||o.isPoints||o.isBatchedMesh||sourceMaterials(o).some(wireframeMaterial)||
         o.customDepthMaterial!=null||o.customDistanceMaterial!=null||
         o.onBeforeShadow!==three.Object3D.prototype.onBeforeShadow||o.onAfterShadow!==three.Object3D.prototype.onAfterShadow)))return true;
@@ -1493,10 +1510,11 @@ export async function createGpuThreeScene(device,scene,{
   }
   function clippingState(){
     if(!clippingEnabled)return null;
-    for(const key of Object.keys(clipping))if(!['planes','localClippingEnabled'].includes(key))fail('CLIPPING',`Unsupported clipping control: ${key}`);
-    const localClippingEnabled=clippingValue(clipping,'localClippingEnabled',false);
+    const controls=passBackgroundState?.webglClipping??clipping;
+    for(const key of Object.keys(controls))if(!['planes','localClippingEnabled'].includes(key))fail('CLIPPING',`Unsupported clipping control: ${key}`);
+    const localClippingEnabled=clippingValue(controls,'localClippingEnabled',false);
     if(typeof localClippingEnabled!=='boolean')fail('CLIPPING','localClippingEnabled must be boolean');
-    return {planes:sourcePlanes(clippingValue(clipping,'planes',[])),localClippingEnabled};
+    return {planes:sourcePlanes(clippingValue(controls,'planes',[])),localClippingEnabled};
   }
   /** Current native binding for a source texture: an acknowledged caller binding,
    * the owned residency, or a dimension-matched zero default while it loads.
@@ -1505,9 +1523,9 @@ export async function createGpuThreeScene(device,scene,{
   function textureBinding(t,reflection=null,initialize=false,slot){
     const generated=pmremOwner?.binding(t)??programShadowOwner?.binding(t)??programSupport?.shadowBinding?.(t)??transmissionOwner?.binding(t);
     if(generated)return generated;
-    // A scan needs the reflected depth/comparison type before the target or
-    // program shadow owner prepares its actual sampled attachment.
-    if(t?.isDepthTexture&&textureScan)return placeholderBinding(t,reflection);
+    // A scan needs only the reflected sampler type. Resolving a pending
+    // shadow attachment as an ordinary target would copy an empty image.
+    if(textureScan&&(t?.isDepthTexture||shadowMoments?.has(t)))return placeholderBinding(t,reflection);
     return textureBindings.binding(t,reflection,{initialize,slot});
   }
   // BatchedMesh requests the first ID upload in its per-view callback.
@@ -1682,15 +1700,17 @@ export async function createGpuThreeScene(device,scene,{
   // including shadow/deformation variants; every material uses its program.
   const programReversedDepth=()=>programRoute()&&programSupport.state?.().reversedDepthBuffer===true;
   const programDepthMode=(state=programSupport?.state?.())=>state?.logarithmicDepthBuffer===true||state?.reversedDepthBuffer===true;
-  // scene.environment read by programs through r186 PMREM instead of the core's
-  // panorama owner: always under in-shader tone mapping, otherwise when the core
-  // owner cannot take the source.
+  // ShaderLib owns in-shader tone mapping, recorded WebGL conversions and
+  // environments outside the fixed panorama owner's source formats.
   function programEnvironmentOwned(state){
     const env=sourceEnvironment();
     if(!programRoute()||!env)return false;
     // Renderer-route PMREMGenerator.fromScene captures: r186 PMREM through programs.
     state??=programSupport.state?.();
     if(programToneMapping(state)||programColorOutput(state)||programDepthMode(state)||!environmentEnabled||env.isF3DSceneEnvironment===true)return true;
+    // A queued parity draw already accepted this image for r186 PMREM.
+    // Refiltering through the fixed owner would read the live pixels again.
+    if(state?.pmrem?.get(env)?.lifetime||state?.renderer?._webglEnvironments?.get(env)?.lifetime)return true;
     // A baked PMREM target is already a GPU atlas, never a CPU panorama.
     // Selecting its program directly avoids constructing a source rejection
     // for every material on every pass of an environment-lit composer.
@@ -1855,7 +1875,10 @@ export async function createGpuThreeScene(device,scene,{
     return [w*scale,h*scale];
   }
   const transmissionTarget=()=>{
-    const camera=transmissionView??(programCamera?.isArrayCamera?programCamera.cameras[0]:programCamera)??(transmissionCamera??=new three.Camera());
+    // Construction scans textures before prepareOnce installs programCamera.
+    // The queued source view already owns the per-camera transmission target.
+    const view=programCamera??programSupport.state?.().cameraSnapshot;
+    const camera=transmissionView??(view?.isArrayCamera?view.cameras[0]:view)??(transmissionCamera??=new three.Camera());
     return transmission().target(camera,...transmissionSize(camera));
   };
   function inTransmissionView(camera,run){
@@ -1863,7 +1886,8 @@ export async function createGpuThreeScene(device,scene,{
     try{return run();}finally{transmissionView=previous;}
   }
   // WebGLClipping inputs for programs: the source Plane objects, not snapshots.
-  const programClippingControls=()=>clippingEnabled?{planes:clippingValue(clipping,'planes',[]),localClippingEnabled:clippingValue(clipping,'localClippingEnabled',false)===true}:null;
+  const programClippingControls=()=>clippingEnabled?passBackgroundState?.webglClipping??
+    {planes:clippingValue(clipping,'planes',[]),localClippingEnabled:clippingValue(clipping,'localClippingEnabled',false)===true}:null;
   const pmrem=()=>pmremOwner??=(programSupport.createPMREM?.(device,t=>textureBinding(t))??fail('MATERIAL','PMREM environments need the program PMREM owner'));
   // r186 WebGLBackground.addToRenderList on the program route: the same
   // plane/box meshes and ShaderLib background programs, drawn first.
@@ -1933,15 +1957,7 @@ export async function createGpuThreeScene(device,scene,{
     const isCubeBackground=background.isCubeTexture===true||(background.isCompressedTexture===true&&!background.isCompressedArrayTexture&&Array.isArray(background.image));
     const ShaderLib=three.ShaderLib,toneMapped=three.ColorManagement.getTransfer(background.colorSpace)!==three.SRGBTransfer;
     if(isCubeBackground||background.mapping===three.CubeUVReflectionMapping){
-      let box=programBackgroundMeshes.box;
-      if(!box){
-        box=new three.Mesh(new three.BoxGeometry(1,1,1),new three.ShaderMaterial({name:'BackgroundCubeMaterial',uniforms:three.UniformsUtils.clone(ShaderLib.backgroundCube.uniforms),
-          vertexShader:ShaderLib.backgroundCube.vertexShader,fragmentShader:ShaderLib.backgroundCube.fragmentShader,side:three.BackSide,depthTest:false,depthWrite:false,fog:false,allowOverride:false}));
-        box.geometry.deleteAttribute('normal');box.geometry.deleteAttribute('uv');
-        box.onBeforeRender=function(renderer,scene,camera){this.matrixWorld.copyPosition(camera.matrixWorld);};
-        Object.defineProperty(box.material,'envMap',{get(){return this.uniforms.envMap.value;}});
-        programBackgroundMeshes.box=box;
-      }
+      const box=programBackgroundMeshes.box??=programSupport.state?.().renderer?._webglSkyBox?.()??createThreeProgramBackgroundBox(three);
       const u=box.material.uniforms;
       u.envMap.value=background;u.backgroundBlurriness.value=blur;u.backgroundIntensity.value=scene.backgroundIntensity*(1-0.76*backdrop);
       u.backgroundRotation.value.setFromMatrix4(bgRotation.makeRotationFromEuler(scene.backgroundRotation)).transpose();
@@ -2632,12 +2648,12 @@ export async function createGpuThreeScene(device,scene,{
       const nodes=passMaterialFrame?.shadowOnly?null:graph();
       if(programShadowMode||passMaterialFrame?.shadowOnly){
         const camera=shadowView();
-        try{programShadows().scanTextures(castingLights(camera),shadowScene(),camera,shadowControls(),shadowRenderer());}
+        try{shadowMoments=programShadows().scanTextures(castingLights(camera),shadowScene(),camera,shadowControls(),shadowRenderer());}
         catch(error){shadowBoundary(error);}
       }
       if(nodes)desired(nodes);
       return textureScan;
-    }finally{textureScan=null;}
+    }finally{textureScan=null;shadowMoments=null;}
   }
   function sameDesired(a,b){return a.length===b.length&&a.every((item,i)=>item.key===b[i].key&&item.geometry===b[i].geometry&&item.programSource===b[i].programSource&&item.deformationSource===b[i].deformationSource&&item.instanceSignature===b[i].instanceSignature&&item.material===b[i].material&&same(item.desc.structural,b[i].desc.structural));}
   // Cameras of one frame (a main view, robot eyes, a shadow pass) each capture

@@ -13,7 +13,7 @@ import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
 const Renderer = createWebGLRendererClass(T, {maxDraws: 64, maxBindings: 64});
 async function fixture(t, RendererType = Renderer) {
-  const device = geometryDevice(); Object.assign(device.limits, {maxTextureDimension2D: 8192, maxBindingsPerBindGroup: 1000});
+  const device = geometryDevice(); Object.assign(device.limits, {maxTextureDimension2D: 8192, maxTextureArrayLayers: 256, maxBindingsPerBindGroup: 1000});
   device.createTexture = descriptor => ({dimension: '2d', depthOrArrayLayers: 1, sampleCount: 1, ...descriptor,
     width: descriptor.size.width ?? descriptor.size[0], height: descriptor.size.height ?? descriptor.size[1],
     createView(options = {}) { return {texture: this, ...options}; }, destroy() { this.destroyed = true; }});
@@ -66,6 +66,597 @@ test('WebGL info follows render return and manual resets while groups and instan
   assert.equal(info.render, render);
 });
 
+for (const autoReset of [true, false])
+test(`WebGL info includes automatic environment filtering once at render return (autoReset=${autoReset})`, async t => {
+  const {renderer, scene, camera, mesh, device} = await fixture(t);
+  const envMap = new T.DataTexture(new Uint16Array(64 * 32 * 4), 64, 32, T.RGBAFormat, T.HalfFloatType);
+  envMap.mapping = T.EquirectangularReflectionMapping;
+  envMap.needsUpdate = true;
+  const material = new T.MeshStandardMaterial({envMap});
+  t.after(() => { material.dispose(); envMap.dispose(); });
+  scene.remove(mesh);
+  scene.add(new T.Mesh(mesh.geometry, material));
+  const {info} = renderer;
+  info.autoReset = autoReset;
+  const read = () => [info.render.frame, info.render.calls, info.render.triangles];
+  // A 16px cube creates one conversion and six pairs of GGX draws.
+  const memory = () => [info.memory.geometries, info.memory.textures];
+  renderer.render(scene, camera);
+  assert.deepEqual(read(), autoReset ? [14, 2, 14] : [14, 14, 158]);
+  // The source plane, seven LOD meshes, input, output, ping-pong and DFG.
+  assert.deepEqual(memory(), [8, 4]);
+  renderer.render(scene, camera);
+  const warm = autoReset ? [15, 1, 2] : [15, 15, 160];
+  assert.deepEqual(read(), warm);
+  await drain(renderer);
+  assert.deepEqual(read(), warm);
+  assert.equal(device.submissions.flat(2).filter(p => p.desc?.label === 'f3d-pmrem').length, 13);
+  assert.deepEqual(memory(), [8, 4]);
+  envMap.dispose();
+  assert.deepEqual(memory(), [8, 2]);
+  renderer.render(scene, camera);
+  assert.deepEqual(read(), autoReset ? [29, 2, 14] : [29, 29, 318]);
+  info.reset();
+  await drain(renderer);
+  assert.deepEqual(read(), [29, 0, 0]);
+  assert.deepEqual(memory(), [8, 4]);
+});
+
+for (const transmission of [false, true])
+test(`WebGL filters a shared blurred sky before the outer reset and reuses it for lighting (transmission=${transmission})`, async t => {
+  const {renderer, scene, camera, mesh, device} = await fixture(t);
+  const sky = new T.DataTexture(new Uint16Array(64 * 32 * 4), 64, 32, T.RGBAFormat, T.HalfFloatType);
+  sky.mapping = T.EquirectangularReflectionMapping;
+  sky.needsUpdate = true;
+  const material = new T.MeshStandardMaterial();
+  t.after(() => { material.dispose(); sky.dispose(); });
+  scene.remove(mesh);
+  scene.add(new T.Mesh(mesh.geometry, material));
+  if (transmission) {
+    const glass = new T.MeshPhysicalMaterial({transmission: 1});
+    scene.add(new T.Mesh(mesh.geometry, glass));
+    t.after(() => glass.dispose());
+  }
+  scene.background = scene.environment = sky;
+  scene.backgroundBlurriness = .35;
+  const {render} = renderer.info;
+  const read = () => [render.frame, render.calls, render.triangles];
+  // The transmission target repeats the sky and the opaque plane.
+  const counts = transmission ? [5, 30] : [2, 14];
+  const memory = () => [renderer.info.memory.geometries, renderer.info.memory.textures];
+  const resident = [9, transmission ? 5 : 4];
+  renderer.render(scene, camera);
+  assert.deepEqual(read(), [14, ...counts]);
+  assert.deepEqual(memory(), resident);
+  await drain(renderer);
+  assert.deepEqual(read(), [14, ...counts]);
+  assert.deepEqual(memory(), resident);
+  assert.equal(device.passes.filter(p => p.desc.label === 'f3d-pmrem').length, 13);
+  renderer.render(scene, camera);
+  assert.deepEqual(read(), [15, ...counts]);
+  await drain(renderer);
+  assert.deepEqual(read(), [15, ...counts]);
+  assert.deepEqual(memory(), resident);
+});
+
+test('WebGL keeps two queued environment generations distinct across disposal', async t => {
+  const f = await fixture(t), {renderer, scene, camera, device} = f;
+  const pixels = new Uint16Array(64 * 32 * 4).fill(0x3434), writes = [];
+  const envMap = new T.DataTexture(pixels, 64, 32, T.RGBAFormat, T.HalfFloatType);
+  device.queue.writeTexture = ({texture}, data) => {
+    if (texture.width === 64 && texture.height === 32) writes.push(new Uint8Array(data.buffer, data.byteOffset, 1)[0]);
+  };
+  envMap.mapping = T.EquirectangularReflectionMapping;
+  envMap.needsUpdate = true;
+  const material = new T.MeshStandardMaterial({envMap});
+  t.after(() => { material.dispose(); envMap.dispose(); });
+  ordinaryMesh(f).material = material;
+  renderer.render(scene, camera);
+  envMap.dispose();
+  pixels.fill(0x3636);
+  assert.equal(renderer.info.memory.textures, 2);
+  renderer.render(scene, camera);
+  pixels.fill(0x3838);
+  assert.equal(renderer.info.render.frame, 28);
+  await drain(renderer);
+  assert.equal(renderer.info.memory.textures, 4);
+  assert.equal(device.passes.filter(p => p.desc.label === 'f3d-pmrem').length, 26);
+  assert.deepEqual(writes, [0x34, 0x36]);
+});
+
+for (const background of [false, true])
+test(`WebGL PMREM only consumes the first cubemap upload until disposal (blurred sky=${background})`, async t => {
+  const f = await fixture(t), {renderer, scene, camera, device} = f;
+  const cube = directCube(t, T.CubeReflectionMapping), material = new T.MeshStandardMaterial();
+  t.after(() => material.dispose());
+  ordinaryMesh(f).material = material;
+  scene.environment = cube;
+  if (background) { scene.background = cube; scene.backgroundBlurriness = .4; }
+  const writes = recordCubeFaces(device), calls = [];
+  cube.onUpdate = texture => {
+    calls.push(texture.id);
+    texture.image[0].image.data.fill(77);
+  };
+  renderer.render(scene, camera);
+  assert.deepEqual(calls, [cube.id]);
+  cube.needsUpdate = true;
+  renderer.render(scene, camera);
+  assert.deepEqual(calls, [cube.id]);
+  await drain(renderer);
+  assert.equal(renderer._dataMapBytes, 0);
+  assert.deepEqual(writes, Array.from({length: 6}, (_, i) => [i, i + 20]));
+  cube.dispose();
+  renderer.render(scene, camera);
+  assert.deepEqual(calls, [cube.id, cube.id]);
+  await drain(renderer);
+  assert.deepEqual(writes.slice(6), Array.from({length: 6}, (_, i) => [i, i ? i + 20 : 77]));
+});
+
+for (const background of [false, true])
+test(`WebGL PMREM survives releasing the CPU image on upload (blurred sky=${background})`, async t => {
+  const f = await fixture(t), {renderer, scene, camera, device} = f;
+  const source = new T.DataTexture(new Uint16Array(64 * 32 * 4).fill(0x3434), 64, 32, T.RGBAFormat, T.HalfFloatType);
+  source.mapping = T.EquirectangularReflectionMapping;
+  source.needsUpdate = true;
+  source.offset.x = .75;
+  const material = new T.MeshStandardMaterial({envMap: source});
+  t.after(() => { material.dispose(); source.dispose(); });
+  ordinaryMesh(f).material = material;
+  if (background) { scene.background = source; scene.backgroundBlurriness = .35; }
+  source.onUpdate = texture => { texture.image = null; };
+  renderer.render(scene, camera);
+  assert.equal(source.image, null);
+  assert.equal(source.matrix.elements[6], 0);
+  assert.equal(renderer.info.render.frame, 14);
+  await drain(renderer);
+  assert.equal(device.passes.filter(p => p.desc.label === 'f3d-pmrem').length, 13);
+  renderer.render(scene, camera);
+  assert.equal(renderer.info.render.frame, 15);
+  assert.equal(renderer.info.render.calls, background ? 2 : 1);
+  await drain(renderer);
+  assert.equal(device.passes.filter(p => p.desc.label === 'f3d-pmrem').length, 13);
+});
+
+test('WebGL PMREM reuses a shared filtered environment in a second scene', async t => {
+  const f = await fixture(t), {renderer, scene, camera, device} = f;
+  const image = new T.DataTexture(new Uint16Array(64 * 32 * 4), 64, 32, T.RGBAFormat, T.HalfFloatType);
+  image.mapping = T.EquirectangularReflectionMapping;
+  image.needsUpdate = true;
+  const cpu = image.image, uploads = [];
+  image.onUpdate = source => { uploads.push(source.version); source.image = null; };
+  const material = new T.MeshStandardMaterial({envMap: image});
+  t.after(() => { material.dispose(); image.dispose(); });
+  const mesh = ordinaryMesh(f), second = new T.Scene();
+  mesh.material = material;
+  second.add(new T.Mesh(mesh.geometry, material));
+  const passes = () => device.passes.filter(p => p.desc.label === 'f3d-pmrem');
+  const output = () => passes().at(-1).desc.colorAttachments[0].view.texture;
+  for (const next of [scene, second, scene]) {
+    const from = device.passes.length;
+    renderer.render(next, camera);
+    await drain(renderer);
+    assert.equal(passes().length, 13);
+    const draws = device.passes.slice(from).filter(p => p.desc.label !== 'f3d-pmrem').flatMap(p => p.draws);
+    assert.ok(draws.some(d => [...d.groups.values()].some(({group}) =>
+      group.entries.some(e => e.resource.texture === output()))), 'application draws sample the filtered target');
+  }
+  assert.deepEqual(uploads, [1]);
+  const first = output();
+  renderer.render(new T.Scene(), camera);
+  renderer.render(second, camera);
+  image.dispose();
+  await drain(renderer);
+  assert.equal(passes().length, 13, 'an accepted warm draw keeps its baked target through disposal');
+  image.image = cpu;
+  image.needsUpdate = true;
+  renderer.render(second, camera);
+  renderer.render(scene, camera);
+  await drain(renderer);
+  assert.deepEqual(uploads, [1, 2]);
+  assert.equal(passes().length, 26);
+  assert.notEqual(output(), first);
+  assert.equal(first.destroyed, true);
+  assert.ok(!output().destroyed);
+  renderer.dispose();
+  await renderer._disposePromise;
+  assert.equal(output().destroyed, true);
+});
+
+test('WebGL PMREM keeps filtered GPU textures local to each renderer', async t => {
+  const a = await fixture(t), b = await fixture(t);
+  const image = directCube(t, T.CubeReflectionMapping);
+  const material = new T.MeshStandardMaterial({envMap: image});
+  t.after(() => material.dispose());
+  const outputs = [];
+  for (const f of [a, b]) {
+    ordinaryMesh(f).material = material;
+    f.renderer.render(f.scene, f.camera);
+    await drain(f.renderer);
+    const pass = f.device.passes.find(p => p.desc.label === 'f3d-pmrem');
+    outputs.push(pass.desc.colorAttachments[0].view.texture);
+  }
+  assert.notEqual(outputs[0], outputs[1]);
+  a.renderer.dispose();
+  await a.renderer._disposePromise;
+  assert.equal(outputs[0].destroyed, true);
+  assert.ok(!outputs[1].destroyed);
+});
+
+function directCube(t, mapping) {
+  const faces = Array.from({length: 6}, (_, i) => new T.DataTexture(new Uint8Array(64).fill(i + 20), 4, 4));
+  const cube = new T.CubeTexture(faces, mapping);
+  cube.generateMipmaps = false;
+  cube.minFilter = T.LinearFilter;
+  cube.needsUpdate = true;
+  t.after(() => { cube.dispose(); for (const face of faces) face.dispose(); });
+  return cube;
+}
+
+function recordCubeFaces(device) {
+  const writes = [];
+  device.queue.writeTexture = ({texture, origin}, data) => {
+    if (texture.size[2] === 6) writes.push([origin[2], data[0]]);
+  };
+  return writes;
+}
+
+for (const sky of [true, false])
+test(`WebGL panorama converts six faces once per source lifetime (background=${sky})`, async t => {
+  const f = await fixture(t), {renderer, scene, camera, device} = f;
+  const pixels = new Uint8Array(32 * 16 * 4).fill(42);
+  const map = new T.DataTexture(pixels, 32, 16);
+  map.mapping = T.EquirectangularReflectionMapping;
+  map.needsUpdate = true;
+  const material = new T.MeshBasicMaterial({envMap: map});
+  t.after(() => { material.dispose(); map.dispose(); });
+  ordinaryMesh(f).material = material;
+  if (sky) scene.background = map;
+  const {render, memory} = renderer.info;
+  const read = () => [render.frame, render.calls, render.triangles, memory.geometries, memory.textures];
+  const writes = [];
+  device.queue.writeTexture = ({texture}, data) => {
+    if (texture.width === 32 && texture.height === 16) writes.push(data[0]);
+  };
+  renderer.render(scene, camera);
+  const cold = [7, 2, 14, sky ? 2 : 1, 2];
+  assert.deepEqual(read(), cold);
+  pixels.fill(85);
+  await drain(renderer);
+  assert.deepEqual(read(), cold);
+  assert.deepEqual(writes, [42]);
+  map.mapping = T.EquirectangularRefractionMapping;
+  material.needsUpdate = true;
+  renderer.render(scene, camera);
+  await drain(renderer);
+  assert.deepEqual(read(), [8, sky ? 2 : 1, sky ? 14 : 2, sky ? 2 : 1, 2]);
+  map.dispose();
+  assert.equal(memory.textures, 0);
+  renderer.render(scene, camera);
+  assert.deepEqual(read(), [15, ...cold.slice(1)]);
+  await drain(renderer);
+  assert.deepEqual(writes, [42, 85]);
+  assert.equal(device.passes.filter(p => p.desc.label === 'f3d-pmrem').length, 12);
+});
+
+test('WebGL panorama raises onUpdate with the conversion sampler, before restoring the source filter', async t => {
+  const f = await fixture(t), {renderer, scene, camera, device} = f;
+  const source = new T.DataTexture(new Uint8Array(32 * 16 * 4).fill(88), 32, 16);
+  source.mapping = T.EquirectangularReflectionMapping;
+  source.minFilter = T.LinearMipmapLinearFilter;
+  source.needsUpdate = true;
+  t.after(() => source.dispose());
+  scene.background = source;
+  ordinaryMesh(f);
+  const filters = [];
+  source.onUpdate = texture => { filters.push(texture.minFilter); texture.image = null; };
+  renderer.render(scene, camera);
+  assert.deepEqual(filters, [T.LinearFilter]);
+  assert.equal(source.minFilter, T.LinearMipmapLinearFilter);
+  renderer.render(scene, camera);
+  await drain(renderer);
+  assert.deepEqual(filters, [T.LinearFilter]);
+  assert.equal(device.passes.filter(p => p.desc.label === 'f3d-pmrem').length, 6);
+});
+
+test('WebGL panorama shares one upload between a sharp sky and separately filtered lighting', async t => {
+  const f = await fixture(t), {renderer, scene, camera, device} = f;
+  const source = new T.DataTexture(new Uint16Array(64 * 32 * 4).fill(0x3434), 64, 32, T.RGBAFormat, T.HalfFloatType);
+  source.mapping = T.EquirectangularReflectionMapping;
+  source.magFilter = T.LinearFilter;
+  source.minFilter = T.LinearMipmapLinearFilter;
+  source.generateMipmaps = true;
+  source.needsUpdate = true;
+  scene.environment = scene.background = source;
+  const material = new T.MeshStandardMaterial();
+  ordinaryMesh(f).material = material;
+  t.after(() => { material.dispose(); source.dispose(); });
+  const writes = [];
+  device.queue.writeTexture = ({texture}, data) => {
+    if (texture.width === 64 && texture.height === 32) writes.push(new Uint8Array(data.buffer, data.byteOffset, 1)[0]);
+  };
+  const {render, memory} = renderer.info;
+  const read = () => [render.frame, render.calls, render.triangles, memory.geometries, memory.textures];
+  renderer.render(scene, camera);
+  assert.deepEqual(read(), [20, 2, 14, 9, 5]);
+  source.dispose();
+  assert.equal(memory.textures, 2);
+  source.image.data.fill(0x3838);
+  renderer.render(scene, camera);
+  await drain(renderer);
+  assert.deepEqual(read(), [40, 2, 14, 9, 5]);
+  assert.deepEqual(writes, [0x34, 0x38]);
+  const base = device.passes.filter(p => p.desc.label === 'f3d-pmrem' && p.desc.colorAttachments[0].view.baseMipLevel === 0);
+  assert.equal(base.length, 38);
+  // Each baking sequence samples the original seven times, once to
+  // begin GGX filtering and once per face. The cube itself retains mips.
+  const sampled = base.flatMap(p => p.draws.flatMap(d => [...d.groups.values()].map(g => g.group.entries)))
+    .filter(entries => entries.some(e => e.resource.texture?.width === 64 && e.resource.texture.height === 32));
+  assert.equal(sampled.length, 14);
+  for (const entries of sampled) assert.equal(entries.find(e => e.resource.minFilter)?.resource.lodMaxClamp, 0);
+  assert.equal(source.minFilter, T.LinearMipmapLinearFilter);
+});
+
+for (const kind of [T.MeshBasicMaterial, T.MeshLambertMaterial, T.MeshPhongMaterial])
+test(`WebGL cubemap keeps each accepted face version through deferred uploads (${kind.name})`, async t => {
+  const f = await fixture(t), mesh = ordinaryMesh(f), {renderer, scene, camera} = f;
+  const cube = directCube(t, T.CubeRefractionMapping), material = new kind({envMap: cube});
+  t.after(() => material.dispose());
+  mesh.material = material;
+  const writes = recordCubeFaces(f.device);
+  cube.offset.x = .5;
+  renderer.render(scene, camera);
+  cube.image[0].image.data.fill(90); cube.needsUpdate = true;
+  renderer.render(scene, camera);
+  cube.image[0].image.data.fill(210);
+  await drain(renderer);
+  assert.deepEqual(writes.filter(([face]) => face === 0), [[0, 20], [0, 90]]);
+  assert.equal(writes.length, 12);
+  assert.equal(cube.matrix.elements[6], 0, 'an environment bind does not update the UV transform');
+  assert.equal(renderer._dataMapBytes, 0);
+  renderer.render(scene, camera);
+  await drain(renderer);
+  assert.equal(writes.length, 12, 'the last CPU edit has no upload request');
+});
+
+for (const slot of ['envMap', 'map'])
+test(`WebGL ${slot} acknowledges a shared upload before return without replaying its callback`, async t => {
+  const f = await fixture(t), mesh = ordinaryMesh(f), {renderer, scene, camera} = f;
+  const cube = slot === 'envMap';
+  const first = cube ? directCube(t, T.CubeReflectionMapping) : new T.DataTexture(new Uint8Array(64).fill(22), 4, 4);
+  if (!cube) first.needsUpdate = true;
+  const transient = first.clone(), peer = first.clone(), material = new T.MeshLambertMaterial({[slot]: first});
+  t.after(() => { material.dispose(); transient.dispose(); peer.dispose(); if (!cube) first.dispose(); });
+  mesh.material = material;
+  const writes = [], calls = [];
+  f.device.queue.writeTexture = ({texture, origin}, data) => {
+    if (cube ? origin?.[2] === 2 : texture.width === 4) writes.push(data[0]);
+  };
+  first.onUpdate = transient.onUpdate = peer.onUpdate = function(value) {
+    assert.equal(this, value);
+    calls.push(value.id);
+    (cube ? value.image[2] : value).image.data.fill(220);
+  };
+  renderer.render(scene, camera);
+  assert.deepEqual(calls, [first.id]);
+  material[slot] = transient;
+  renderer.render(scene, camera);
+  transient.dispose();
+  material[slot] = peer;
+  renderer.render(scene, camera);
+  first.dispose();
+  assert.equal(renderer.info.memory.textures, 1);
+  await drain(renderer);
+  assert.deepEqual(calls, [first.id]);
+  assert.deepEqual(writes, [22]);
+  peer.dispose();
+  assert.equal(renderer.info.memory.textures, 0);
+});
+
+test('WebGL cubemap keeps the accepted faces when the upload callback throws', async t => {
+  const f = await fixture(t), {renderer, scene, camera} = f;
+  const cube = directCube(t, T.CubeReflectionMapping), material = new T.MeshBasicMaterial({envMap: cube});
+  t.after(() => material.dispose());
+  ordinaryMesh(f).material = material;
+  const writes = recordCubeFaces(f.device), error = new Error('abort after upload');
+  let calls = 0;
+  cube.onUpdate = () => { calls++; cube.image[0].image.data.fill(210); throw error; };
+  assert.throws(() => renderer.render(scene, camera), e => e === error);
+  assert.equal(renderer.info.render.calls, 0);
+  renderer.render(scene, camera);
+  await drain(renderer);
+  assert.equal(calls, 1);
+  assert.deepEqual(writes, Array.from({length: 6}, (_, i) => [i, i + 20]));
+  assert.equal(renderer._dataMapBytes, 0);
+});
+
+for (const mapping of [T.CubeReflectionMapping, T.CubeRefractionMapping])
+test(`WebGL cubemap stays resident across material switches (mapping=${mapping})`, async t => {
+  const f = await fixture(t), mesh = ordinaryMesh(f), {renderer, scene, camera} = f;
+  const cube = directCube(t, mapping), material = new T.MeshLambertMaterial({envMap: cube});
+  t.after(() => material.dispose());
+  let uploads = 0;
+  f.device.queue.writeTexture = ({texture}) => { if (texture.size[2] === 6) uploads++; };
+  const {memory} = renderer.info;
+  for (const next of [material, f.mesh.material, material]) {
+    mesh.material = next;
+    renderer.render(scene, camera);
+    assert.equal(memory.textures, 1);
+    await drain(renderer);
+    assert.equal(memory.textures, 1);
+    assert.equal(uploads, 6);
+  }
+  cube.dispose();
+  assert.equal(memory.textures, 0);
+  renderer.render(scene, camera);
+  assert.equal(memory.textures, 1);
+  await drain(renderer);
+  assert.equal(uploads, 12);
+  assert.equal(memory.textures, 1);
+});
+
+for (const kind of [T.MeshLambertMaterial, T.MeshStandardMaterial])
+test(`WebGL cubemap disposal before GPU upload survives drain (${kind.name})`, async t => {
+  const f = await fixture(t), mesh = ordinaryMesh(f), {renderer, scene, camera} = f;
+  const cube = directCube(t, T.CubeReflectionMapping), material = new kind({envMap: cube});
+  t.after(() => material.dispose());
+  mesh.material = material;
+  const {memory} = renderer.info, remaining = material.isMeshStandardMaterial ? 2 : 0;
+  renderer.render(scene, camera);
+  assert.equal(memory.textures, remaining ? 4 : 1);
+  cube.dispose();
+  assert.equal(memory.textures, remaining);
+  await drain(renderer);
+  assert.equal(memory.textures, remaining);
+});
+
+test('WebGL cubemap residency is per renderer and per disposal, shared by compatible materials', async t => {
+  const a = await fixture(t), b = await fixture(t), cube = directCube(t, T.CubeReflectionMapping);
+  const basic = new T.MeshBasicMaterial({envMap: cube}), phong = new T.MeshPhongMaterial({envMap: cube});
+  t.after(() => { basic.dispose(); phong.dispose(); });
+  const counts = () => [a, b].map(f => f.renderer.info.memory.textures);
+  for (const f of [a, b]) {
+    const mesh = ordinaryMesh(f);
+    mesh.material = basic;
+    f.scene.add(new T.Mesh(mesh.geometry, phong));
+    f.renderer.render(f.scene, f.camera);
+  }
+  assert.deepEqual(counts(), [1, 1]);
+  cube.dispose();
+  assert.deepEqual(counts(), [0, 0]);
+  a.renderer.render(a.scene, a.camera);
+  assert.deepEqual(counts(), [1, 0]);
+  await Promise.all([drain(a.renderer), drain(b.renderer)]);
+  assert.deepEqual(counts(), [1, 0]);
+});
+
+for (const sortObjects of [false, true])
+test(`WebGL filters the opaque car before its transparent grid and glass (sort=${sortObjects})`, async t => {
+  const f = await fixture(t), {renderer, scene, camera, device} = f;
+  const env = new T.DataTexture(new Uint16Array(64 * 32 * 4), 64, 32, T.RGBAFormat, T.HalfFloatType);
+  env.mapping = T.EquirectangularReflectionMapping;
+  env.needsUpdate = true;
+  scene.environment = env;
+  const grid = new T.GridHelper(2, 2), body = new T.MeshStandardMaterial();
+  const glass = new T.MeshPhysicalMaterial({transmission: 1});
+  t.after(() => { env.dispose(); grid.dispose(); body.dispose(); glass.dispose(); });
+  grid.material.transparent = true;
+  grid.renderOrder = -1;
+  f.mesh.material.transparent = true;
+  renderer.sortObjects = sortObjects;
+  const overlay = ordinaryMesh(f);
+  scene.add(grid, new T.Mesh(overlay.geometry, glass), new T.Mesh(overlay.geometry, body));
+  const {render, memory} = renderer.info;
+  const read = () => [render.frame, render.calls, render.triangles, render.lines, memory.geometries, memory.textures];
+  renderer.render(scene, camera);
+  // The transmission prepass repeats only the body. The grid still has six lines.
+  assert.deepEqual(read(), [14, 6, 20, 6, 9, 5]);
+  await drain(renderer);
+  assert.deepEqual(read(), [14, 6, 20, 6, 9, 5]);
+  renderer.render(scene, camera);
+  await drain(renderer);
+  assert.deepEqual(read(), [15, 5, 8, 6, 9, 5]);
+  assert.equal(device.passes.filter(p => p.desc.label === 'f3d-pmrem').length, 13);
+});
+
+for (const order of ['material', 'group', 'unsorted', 'accumulate'])
+test(`WebGL filters the first lit draw in a mixed opaque list in ${order} order`, async t => {
+  const f = await fixture(t), {renderer, scene, camera, device} = f;
+  const envMap = new T.DataTexture(new Uint16Array(64 * 32 * 4), 64, 32, T.RGBAFormat, T.HalfFloatType);
+  envMap.mapping = T.EquirectangularReflectionMapping;
+  envMap.needsUpdate = true;
+  const uploads = [];
+  envMap.onUpdate = () => uploads.push(envMap.image.data[0]);
+  envMap.image.data[0] = 42;
+  const material = new T.MeshStandardMaterial({envMap});
+  t.after(() => { material.dispose(); envMap.dispose(); });
+  const unlit = ordinaryMesh(f);
+  const group = new T.Group();
+  group.add(new T.Mesh(unlit.geometry, material));
+  if (order === 'group') group.renderOrder = -1;
+  renderer.sortObjects = order !== 'unsorted';
+  renderer.info.autoReset = order !== 'accumulate';
+  // Traversal visits the lit mesh first. The lower unlit material ID
+  // sorts first unless overridden by an earlier group or sorting is off.
+  scene.remove(unlit);
+  scene.add(group, unlit);
+  const {render} = renderer.info;
+  const read = () => [render.frame, render.calls, render.triangles];
+  renderer.render(scene, camera);
+  assert.deepEqual(read(), order === 'accumulate' ? [14, 15, 160] : order === 'material' ? [14, 2, 14] : [14, 3, 16]);
+  assert.deepEqual(uploads, [42]);
+  envMap.image.data[0] = 99;
+  scene.remove(unlit);
+  renderer.render(scene, camera);
+  await drain(renderer);
+  assert.equal(device.passes.filter(p => p.desc.label === 'f3d-pmrem').length, 13);
+  assert.deepEqual(read(), order === 'accumulate' ? [15, 16, 162] : [15, 1, 2]);
+  assert.deepEqual(uploads, [42]);
+  renderer.render(new T.Scene(), camera);
+  scene.add(unlit);
+  renderer.render(scene, camera);
+  envMap.dispose();
+  await drain(renderer);
+  assert.equal(device.passes.filter(p => p.desc.label === 'f3d-pmrem').length, 13, 'queued warm draws retain the filtered map');
+  assert.deepEqual(uploads, [42]);
+});
+
+test('WebGL transmission preflight and submission share one render target per camera', async t => {
+  const created = [];
+  class Target extends T.WebGLRenderTarget {
+    constructor(...args) {
+      super(...args);
+      if (this.texture.generateMipmaps && this.texture.type === T.HalfFloatType) created.push(this);
+    }
+  }
+  const f = await fixture(t, createWebGLRendererClass({...T, WebGLRenderTarget: Target}));
+  const {scene, renderer, camera} = f;
+  const glass = new T.MeshPhysicalMaterial({transmission: .8});
+  t.after(() => glass.dispose());
+  ordinaryMesh(f).material = glass;
+  renderer.render(scene, camera);
+  assert.equal(created.length, 1, 'the source allocates its target before returning');
+  assert.equal(renderer.info.memory.textures, 2, 'transmission color and DFG');
+  await drain(renderer);
+  assert.equal(created.length, 1);
+  assert.equal(renderer.info.memory.textures, 2);
+  renderer.setSize(24, 24, false);
+  renderer.render(scene, camera);
+  await drain(renderer);
+  assert.equal(created.length, 1);
+  assert.equal(created[0].width, 24);
+  assert.equal(renderer.info.memory.textures, 2);
+  renderer.render(scene, camera.clone());
+  assert.equal(renderer.info.memory.textures, 3);
+  await drain(renderer);
+  assert.equal(created.length, 2);
+  assert.equal(renderer.info.memory.textures, 3);
+  created[1].dispose();
+  assert.equal(renderer.info.memory.textures, 2);
+});
+
+test('WebGL counts the opaque transmission pass, glass back faces and ordinary transparency at return', async t => {
+  const f = await fixture(t), {renderer, scene, camera} = f;
+  const opaque = ordinaryMesh(f);
+  const glass = new T.MeshPhysicalMaterial({transmission: .8, side: T.DoubleSide});
+  const overlay = new T.MeshBasicMaterial({transparent: true, opacity: .5});
+  t.after(() => { glass.dispose(); overlay.dispose(); });
+  scene.add(new T.Mesh(opaque.geometry, glass), new T.Mesh(opaque.geometry, overlay));
+  const {render} = renderer.info;
+  const read = () => [render.frame, render.calls, render.triangles];
+  renderer.render(scene, camera);
+  // Opaque + glass back faces, then opaque + glass + overlay.
+  assert.deepEqual(read(), [1, 5, 10]);
+  await drain(renderer);
+  assert.deepEqual(read(), [1, 5, 10]);
+  renderer.info.autoReset = false;
+  glass.side = T.FrontSide;
+  glass.needsUpdate = true;
+  renderer.render(scene, camera);
+  assert.deepEqual(read(), [2, 9, 18]);
+  await drain(renderer);
+  assert.deepEqual(read(), [2, 9, 18]);
+});
+
 test('WebGL info survives a clear and the next animation tick until another render', async t => {
   const {renderer, scene, camera} = await fixture(t);
   const {info} = renderer;
@@ -84,6 +675,52 @@ test('WebGL info survives a clear and the next animation tick until another rend
   reset();
   update(3, 0, 4); update(4, 1, 3); update(4, 2, 2); update(4, 3, 2); update(9, 4, 2);
   assert.deepEqual(read(), [1, 5, 6, 20, 12]);
+});
+
+test('queued fullscreen draws publish accepted ranges and visibility once before preparation', async t => {
+  const {renderer, camera} = await fixture(t);
+  const geometry = new T.PlaneGeometry(), material = new T.ShaderMaterial({
+    vertexShader: 'void main(){ gl_Position = vec4(position,1.0); }',
+    fragmentShader: 'void main(){ gl_FragColor = vec4(1.0); }'
+  });
+  const quad = new T.Mesh(geometry, material);
+  t.after(() => { geometry.dispose(); material.dispose(); });
+  const {info} = renderer;
+  info.autoReset = false;
+  const counts = () => [info.render.frame, info.render.calls, info.render.triangles];
+  geometry.setDrawRange(3, Infinity);
+  renderer.render(quad, camera);
+  assert.deepEqual(counts(), [1, 1, 1]);
+  assert.equal(info.memory.geometries, 1);
+  geometry.dispose();
+  assert.equal(info.memory.geometries, 0);
+  geometry.setDrawRange(0, Infinity);
+  quad.position.x = 500;
+  renderer.render(quad, camera);
+  assert.deepEqual(counts(), [2, 1, 1]);
+  quad.position.x = 0;
+  quad.layers.set(1);
+  renderer.render(quad, camera);
+  assert.deepEqual(counts(), [3, 1, 1]);
+  assert.equal(info.memory.geometries, 0);
+  quad.layers.set(0);
+  material.visible = false;
+  renderer.render(quad, camera);
+  assert.deepEqual(counts(), [4, 1, 1]);
+  assert.equal(info.memory.geometries, 1, 'geometry projects before material visibility');
+  material.visible = true;
+  material.transparent = true; material.side = T.DoubleSide; material.forceSinglePass = false;
+  renderer.render(quad, camera);
+  assert.deepEqual(counts(), [5, 3, 5]);
+  geometry.dispose();
+  await drain(renderer);
+  assert.deepEqual(counts(), [5, 3, 5]);
+  assert.equal(info.memory.geometries, 0, 'private replay must not revive a disposed public geometry');
+  renderer.render(quad, camera);
+  assert.equal(info.memory.geometries, 1, 'warm reuse re-establishes the same public source');
+  info.reset();
+  await drain(renderer);
+  assert.deepEqual(counts(), [6, 0, 0]);
 });
 
 function instanceDraws(device) {

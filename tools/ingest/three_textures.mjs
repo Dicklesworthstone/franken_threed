@@ -928,7 +928,7 @@ export function createGpuThreeTextures(device,{
     if(d.fixedMap)d.key+='/'+t.id;
     // WebGLTextures.getTextureCacheKey distinguishes source options even
     // when they lower to the same sampler (e.g. wrapR on a 2D texture).
-    if(webglVersioning && d.viewDimension==='2d' && !d.nativeMedia){
+    if(webglVersioning && (d.viewDimension==='2d'||d.viewDimension==='cube'||t.isF3DMorphTexture) && !d.nativeMedia){
       const key=webglTextureCacheKey(input?.view??t);
       // Video shares the source cache key, but has its own frame upload clock.
       if(!d.video)d.webglKey=key;
@@ -1808,7 +1808,7 @@ export function createGpuThreeTextures(device,{
             }
             catch(e){if(!d.externalTexture)texture.destroy();keys.delete(d.key);textureBytes=Math.max(0,textureBytes-d.bytes);throw e;}
             if(!d.externalTexture)stats.allocations++;
-            // Ordinary 2D images follow the public bind and dispose epoch,
+            // Ordinary images follow the public bind and dispose epoch,
             // which can precede this physical allocation by several draws.
             if(webglInfo && !d.externalTexture && !(watchMap && d.webglKey)){
               resource.memoryMap=webglInfo.memoryMap;
@@ -1821,8 +1821,9 @@ export function createGpuThreeTextures(device,{
           // A deferred draw can install this residency after the public
           // texture has already been disposed and reused for another frame.
           r.lifetime=queuedDataMap?.(t)?.publication.lifetime;
-          if(watchMap && !r.lifetime && d.viewDimension==='2d' && !d.video && !d.externalTexture &&
-             !d.manual && !d.blockUploads && !d.nativeAllocation && d.channels===4)r.lifetime=watchMap(t);
+          if(watchMap && !r.lifetime && (webglInfo && (d.cube||t.isF3DMorphTexture) && d.webglKey ||
+             d.viewDimension==='2d' && !d.video && !d.externalTexture && !d.manual &&
+             !d.blockUploads && !d.nativeAllocation && d.channels===4))r.lifetime=watchMap(t);
           if(!r.lifetime?.ref)r.texture=t;
           r.listener=listener(r);
           records.set(t,r);residents.add(r);
@@ -2135,7 +2136,7 @@ export function createThreeTextureBindings(device,state) {
       return checked(b);
     }
     if(!state.autoTextures)fail('TEXTURE','Supply an acknowledged binding or enable automatic textures');
-    if(t.onUpdate!==null && !(t.isDataTexture===true && typeof t.onUpdate==='function' && state.webglDataHook?.(t)))
+    if(t.onUpdate!==null && !((t.isDataTexture===true||t.isCubeTexture===true) && typeof t.onUpdate==='function' && state.webglDataHook?.(t)))
       fail('HOOK','Custom texture upload callbacks require the explicit texture owner');
     const owner=state.ownedTextures(),scan=state.textureScan,pending=state.pendingTextures;
     if(scan||pending.has(t)){

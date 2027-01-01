@@ -45,7 +45,7 @@ const COLOR_FORMAT = 'rgba16float', SAMPLES = 4;
 // of the current canvas or render target. Destination bridges keep their own
 // programs, but borrow the same source target identity and GPU image.
 const rendererTargets = new WeakMap();
-function acquireTargets(renderer, scene) {
+function transmissionPool(renderer, scene) {
   let scenes = renderer && scene ? rendererTargets.get(renderer) : null;
   if (renderer && scene && !scenes) rendererTargets.set(renderer, scenes = new WeakMap());
   let pool = scenes?.get(scene);
@@ -53,11 +53,25 @@ function acquireTargets(renderer, scene) {
     pool = {targets: new Map(), bindings: new Map(), owners: 0};
     scenes?.set(scene, pool);
   }
-  pool.owners++;
-  return {pool, release() {
-    if (--pool.owners !== 0) return false;
-    scenes?.delete(scene); return true;
-  }};
+  return pool;
+}
+
+function targetState(T, targets, camera, stencilBuffer) {
+  let state = targets.get(camera.id);
+  if (!state) {
+    const target = new T.WebGLRenderTarget(1, 1, {generateMipmaps: true, type: T.HalfFloatType, minFilter: T.LinearMipmapLinearFilter,
+      samples: SAMPLES, stencilBuffer, resolveDepthBuffer: false, resolveStencilBuffer: false,
+      storeMultisampledDepthBuffer: false, storeMultisampledStencilBuffer: false, colorSpace: T.ColorManagement.workingColorSpace});
+    targets.set(camera.id, state = {target, gpu: null});
+  }
+  return state;
+}
+
+// r186 constructs the public texture before the first opaque draw. The
+// device owner allocates its storage later, at the actual viewport size.
+export function selectTransmissionTarget(T, renderer, scene, camera) {
+  const state = targetState(T, transmissionPool(renderer, scene).targets, camera, renderer._webglConstructorStencil === true);
+  renderer._textureHistory?.projectTarget(state.target);
 }
 
 function scoped(device, operation) {
@@ -73,14 +87,16 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
   const records = new Map(), lost = new Promise(() => {});
   // r186 closes over the construction attribute, independently of the current
   // destination and later public renderer property changes.
-  const stencilAttachment = support.state?.().renderer?._webglConstructorStencil === true;
+  const owner = support.state?.().renderer;
+  const stencilAttachment = owner?._webglConstructorStencil === true;
   const depthFormat = stencilAttachment ? 'depth24plus-stencil8' : 'depth24plus';
   const meshes = createProgramMeshes({device, format: COLOR_FORMAT, depthFormat, sampleCount: SAMPLES, maxDraws, label,
     fail: (code, message) => { throw new ThreeProgramTransmissionError(code.replace(/^ANIMATION_RENDER_/, ''), message); }, scoped, lost, createUniformPageAllocator});
   const sampler = device.createSampler({label, magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear',
     addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge'});
-  const shared = acquireTargets(support.state?.().renderer, scene);
-  const {targets, bindings} = shared.pool;
+  const pool = transmissionPool(owner, scene);
+  pool.owners++;
+  const {targets, bindings} = pool;
   const clearColor = new T.Color();
   let disposed = false, mipper = null, pending = [];
   const clearPipelines = new Map();
@@ -92,14 +108,10 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
 
   /** currentRenderState.state.transmissionRenderTarget[camera.id], sized as r186 sizes it. */
   function targetFor(camera, width, height) {
-    let state = targets.get(camera.id);
-    if (!state) {
-      const target = new T.WebGLRenderTarget(1, 1, {generateMipmaps: true, type: T.HalfFloatType, minFilter: T.LinearMipmapLinearFilter,
-        samples: SAMPLES, stencilBuffer: stencilAttachment, resolveDepthBuffer: false, resolveStencilBuffer: false,
-        storeMultisampledDepthBuffer: false, storeMultisampledStencilBuffer: false, colorSpace: T.ColorManagement.workingColorSpace});
-      targets.set(camera.id, state = {target, gpu: null});
-    }
+    const state = targetState(T, targets, camera, stencilAttachment);
     state.target.setSize(width, height);
+    // setSize disposes the previous residency, retaining the target identity.
+    owner?._textureHistory?.projectTarget(state.target);
     return state;
   }
   /** GPU storage for a target's current size; true when it had to change. */
@@ -434,7 +446,8 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
     dispose() {
       if (disposed) return;
       disposed = true;
-      if (shared.release()) {
+      if (--pool.owners === 0) {
+        rendererTargets.get(owner)?.delete(scene);
         for (const state of targets.values()) { if (state.gpu) release(state); state.target.dispose(); }
         targets.clear();
       }

@@ -146,7 +146,7 @@ export function isOrdinaryPassDeformation(T, object, {maxValues = 1048576} = {})
   return true;
 }
 
-export function createThreePassSkeletons(T) {
+export function createThreePassSkeletons(T, history = {}) {
   let states = new WeakMap();
   const active = new Set(); let closed = false;
   // Keep only small private palette textures between animation callbacks.
@@ -163,20 +163,40 @@ export function createThreePassSkeletons(T) {
   return {
     capture(source) {
       if (closed) fail();
-      let state = states.get(source);
+      // A reused Skeleton may already have a new public bone texture while
+      // the last draw using its previous one is still waiting for the GPU.
+      const lifetime = source.boneTexture && history.watchTexture?.(source.boneTexture);
+      const owner = lifetime ?? source;
+      let state = states.get(owner);
       if (!state) {
         const view = Object.create(T.Skeleton.prototype, fields({uuid: source.uuid, bones: [], boneInverses: [], boneMatrices: null, boneTexture: null,
           computeBoneTexture() {
             if (closed || !state.references) fail();
             return T.Skeleton.prototype.computeBoneTexture.call(this);
           }}));
-        state = {view, references: 0}; states.set(source, state);
+        state = {view, references: 0}; states.set(owner, state);
+        lifetime?.releases.add(() => {
+          idle.get(state)?.dispose();
+          idle.delete(state);
+        });
       }
       const view = state.view; state.references++; active.add(state);
       const bones = source.bones.map(bone => Object.create(T.Bone.prototype, fields({matrixWorld: new T.Matrix4().copy(bone.matrixWorld)})));
       const boneInverses = source.boneInverses.map(matrix => new T.Matrix4().copy(matrix));
       const size = Math.max(4, Math.ceil(Math.sqrt(bones.length * 4) / 4) * 4);
       const palette = new Float32Array(size * size * 4); palette.set(source.boneMatrices);
+      // The source already created the DataTexture and Source at projection.
+      // Repeating those constructors here consumes application UUIDs. Keep a
+      // private upload identity, version, listeners and pixels for this pose.
+      const current = view.boneTexture ?? idle.get(state);
+      let initial;
+      if (source.boneTexture && current?.image.width !== size) {
+        const original = source.boneTexture;
+        const input = Object.create(T.TextureSource.prototype, fields({...original.source, id: original.source.id,
+          data: {data: palette, width: size, height: size}}));
+        initial = Object.create(T.DataTexture.prototype, fields({...original, id: original.id, source: input,
+          _listeners: undefined, updateRanges: [], mipmaps: []}));
+      }
       let released = false;
       return {view,
         install() {
@@ -191,6 +211,11 @@ export function createThreePassSkeletons(T) {
           } else if (texture && texture.image.data !== palette) {
             texture.image.data = palette; texture.needsUpdate = true;
           }
+          if (!view.boneTexture && initial) {
+            view.boneTexture = initial;
+            // Only the public palette counts as a WebGL texture.
+            if (history.watchTexture) history.watchTexture(initial).projectImage = null;
+          }
           view.bones = bones; view.boneInverses = boneInverses; view.boneMatrices = palette;
         },
         safe: () => data(source, 'update') === T.Skeleton.prototype.update &&
@@ -200,7 +225,7 @@ export function createThreePassSkeletons(T) {
           released = true;
           if (--state.references === 0) {
             const texture = view.boneTexture;
-            if (!closed && texture && texture.image.width <= maxSide) {
+            if (!closed && !lifetime?.retired && texture && texture.image.width <= maxSide) {
               view.boneTexture = null;
               texture.image.data = null;
               idle.set(state, texture);

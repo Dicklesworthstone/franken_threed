@@ -300,6 +300,10 @@ function reflect(shared, units, varyings) {
     ...(shared.implicitCubeLod ? {implicitCubeLod: true} : {}),
     ...(shared.viewDx && shared.viewDy && varyings.some(v => v.name === 'vViewPosition' && same(v.type, V('float', 3)))
       ? {viewPositionDerivatives: true} : {}),
+    ...(shared.normalDx && shared.normalDy && varyings.some(v => v.name === 'vNormal' && same(v.type, V('float', 3)))
+      ? {normalDerivatives: true} : {}),
+    ...(shared.bumpDx && shared.bumpDy && varyings.some(v => v.name === 'vBumpMapUv' && same(v.type, V('float', 2)))
+      ? {bumpDerivatives: true} : {}),
     writesFragDepth: units.fragment.used.has('gl_FragDepth'),
     usesFrontFacing: units.fragment.used.has('gl_FrontFacing'),
     discards: units.fragment.discards,
@@ -1805,9 +1809,13 @@ class Unit {
       case 'unpackUnorm2x16': need(1); return {c: `unpack2x16unorm(${args[0].c})`, t: V('float', 2)};
       case 'dFdx': case 'dFdy': {
         need(1);
-        // r186's flat normal uses both derivatives of this linked varying.
+        // r186 differentiates view position for flat normals and the
+        // unperturbed interpolated normal for physical geometry roughness.
         const dx = name === 'dFdx';
         if (this.stage === 'fragment' && args[0].c === 'vViewPosition') this.shared[dx ? 'viewDx' : 'viewDy'] = true;
+        if (this.stage === 'fragment' && args[0].c === 'nonPerturbedNormal') this.shared[dx ? 'normalDx' : 'normalDy'] = true;
+        // dHdxy_fwd uses these offsets for two adjacent height samples.
+        if (this.stage === 'fragment' && args[0].c === 'vBumpMapUv') this.shared[dx ? 'bumpDx' : 'bumpDy'] = true;
         const code = `${dx ? 'dpdx' : 'dpdy'}(${args[0].c})`;
         return {c: dx || this.shared.glRows ? code : `(-${code})`, t: args[0].t};
       }

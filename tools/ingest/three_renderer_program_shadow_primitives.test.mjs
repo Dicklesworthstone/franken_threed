@@ -5,8 +5,9 @@ import assert from 'node:assert/strict';
 import * as T from '../../upstream/three.js/build/three.module.js';
 import {createWebGLRendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
+import {SunLight} from './fixtures/three_sun_light.mjs';
 
-async function fixture(t, object, pointLight = false, classOptions = {}) {
+async function fixture(t, object, pointLight = false, classOptions = {}, {light = new (pointLight ? T.PointLight : T.DirectionalLight)(), cold = false} = {}) {
   const device = geometryDevice(); device.textures = []; device.features = new Set(['float32-filterable']);
   Object.assign(device.limits, {maxTextureDimension2D: 8192, maxTextureArrayLayers: 256});
   device.createTexture = descriptor => {
@@ -27,15 +28,79 @@ async function fixture(t, object, pointLight = false, classOptions = {}) {
   renderer.shadowMap.enabled = true; renderer.shadowMap.type = T.BasicShadowMap;
   const scene = new T.Scene(), camera = new T.PerspectiveCamera(50, 4 / 3, .1, 20);
   camera.position.z = 4; object.castShadow = true; object.frustumCulled = false;
-  const light = new (pointLight ? T.PointLight : T.DirectionalLight)();
   light.position.set(1, 2, 3); light.castShadow = true; light.shadow.mapSize.set(16, 8);
-  scene.add(object, light); await renderer.init();
+  scene.add(object, light);
+  if (!cold) await renderer.init();
   t.after(() => { renderer.dispose(); light.shadow.dispose(); object.geometry.dispose();
     for (const material of Array.isArray(object.material) ? object.material : [object.material]) material.dispose();
     object.customDepthMaterial?.dispose(); object.customDistanceMaterial?.dispose(); });
   const render = async () => { renderer.render(scene, camera); await renderer.waitForGPU(); };
   const shadowDraws = () => device.submissions.flat(2).filter(pass => pass.desc.colorAttachments.length === 0).flatMap(pass => pass.draws);
   return {device, renderer, scene, camera, light, render, shadowDraws};
+}
+
+async function queuedSun(t, bulb = false) {
+  const geometry = new T.PlaneGeometry(), bone = new T.Bone();
+  geometry.setAttribute('skinIndex', new T.Uint16BufferAttribute(new Uint16Array(16), 4));
+  geometry.setAttribute('skinWeight', new T.Float32BufferAttribute([1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0], 4));
+  const map = new T.DataTexture(new Uint8Array([255, 120, 0, 255]), 1, 1);
+  map.needsUpdate = true;
+  const mesh = new T.SkinnedMesh(geometry, new T.MeshStandardMaterial({map}));
+  mesh.add(bone);
+  mesh.bind(new T.Skeleton([bone]));
+  t.after(() => { mesh.skeleton.dispose(); map.dispose(); });
+  const {renderer, scene, camera, shadowDraws, light} = await fixture(t, mesh, false, {}, {light: new SunLight(), cold: true});
+  light.shadow.mapSize.set(64, 64);
+  const point = bulb && new T.PointLight(0xffee88, 2, 40);
+  if (point) {
+    point.position.set(1, 2, -3);
+    point.castShadow = true;
+    point.shadow.mapSize.set(16, 16);
+    scene.add(point);
+    const helper = new T.SkeletonHelper(mesh);
+    helper.visible = false;
+    scene.add(helper);
+    t.after(() => { point.shadow.dispose(); helper.dispose(); });
+  }
+  const {render} = renderer.info;
+  const counts = () => [render.frame, render.calls, render.triangles];
+  const marker = new T.Texture();
+  renderer.render(scene, camera);
+  assert.deepEqual(counts(), bulb ? [1, 9, 18] : [1, 3, 6]);
+  assert.equal(mesh.skeleton.boneTexture.id, marker.id + 4);
+  const atlas = light.shadow.map;
+  assert.deepEqual([atlas.width, atlas.height, atlas.depthTexture.id, atlas.depthTexture.compareFunction],
+    [128, 64, marker.id + 3, null]);
+  const cube = point && point.shadow.map;
+  if (point) {
+    assert.equal(cube.isWebGLCubeRenderTarget, true);
+    assert.equal(cube.depthTexture.id, marker.id + 8);
+    assert.deepEqual(point.shadow.camera.position.toArray(), [1, 2, -3]);
+    assert.equal(point.shadow.camera.far, 40);
+    point.position.set(5, 4, 3);
+    point.shadow.autoUpdate = false;
+  }
+  // WebGL counts the sun color/depth pair and the cube color alone.
+  assert.equal(renderer.info.memory.textures, bulb ? 6 : 5);
+  mesh.visible = false;
+  renderer.render(scene, camera);
+  assert.deepEqual(counts(), [2, 0, 0]);
+  await renderer.waitForGPU();
+  assert.deepEqual(counts(), [2, 0, 0]);
+  assert.equal(light.shadow.map, atlas);
+  if (point) {
+    assert.equal(point.shadow.map, cube);
+    assert.deepEqual(point.shadow.camera.position.toArray(), [1, 2, -3]);
+    assert.equal(renderer.info.memory.textures, 6);
+    point.shadow.dispose();
+  }
+  assert.equal(renderer.info.memory.textures, 5);
+  light.shadow.dispose();
+  assert.equal(renderer.info.memory.textures, 3);
+  mesh.skeleton.dispose();
+  assert.equal(renderer.info.memory.textures, 2);
+  marker.dispose();
+  assert.equal(shadowDraws().length, bulb ? 8 : 2);
 }
 
 test('H4 shadow target precedes morph and DFG textures without private cameras or backdrop UUIDs', async t => {
@@ -69,6 +134,292 @@ test('H4 shadow target precedes morph and DFG textures without private cameras o
   assert.equal(shadows, 2);
   assert.equal(f.shadowDraws().length, 2);
   assert.ok(f.device.snapshots.flat().some(draw => draw.pipeline.fragment?.module.code.includes('airNoise')));
+});
+
+test('queued SunLight cascades and the color pass keep the accepted skinned mesh', queuedSun);
+test('queued SunLight and point cube share the accepted skinned mesh', t => queuedSun(t, true));
+
+test('queued directional shadows retain each accepted target and orthographic frustum', async t => {
+  const mesh = new T.Mesh(new T.PlaneGeometry(), new T.MeshStandardMaterial());
+  const {renderer, scene, light, camera, shadowDraws} = await fixture(t, mesh, false, {}, {cold: true});
+  mesh.frustumCulled = true;
+  scene.add(light.target);
+  light.position.set(0, 0, 3);
+  const {shadow} = light;
+  Object.assign(shadow.camera, {left: -1, right: 1, top: 1, bottom: -1, near: 1, far: 4});
+  const secondLight = light.clone();
+  secondLight.position.x = secondLight.target.position.x = 8;
+  scene.add(secondLight, secondLight.target);
+  t.after(() => secondLight.shadow.dispose());
+  const marker = new T.Texture();
+  t.after(() => marker.dispose());
+  renderer.render(scene, camera);
+  assert.equal(renderer.info.render.calls, 2);
+  assert.equal(shadow.map.depthTexture.id, marker.id + 3);
+  assert.equal(secondLight.shadow.map.depthTexture.id, marker.id + 6);
+  assert.equal(renderer.info.memory.textures, 5);
+  assert.deepEqual(shadow.camera.position.toArray(), [0, 0, 3]);
+  const first = shadow.matrix.clone();
+  light.target.position.x = 10;
+  renderer.render(scene, camera);
+  assert.equal(renderer.info.render.calls, 1);
+  const second = shadow.matrix.clone();
+  assert.ok(!first.equals(second));
+  light.target.position.x = 0;
+  light.position.x = 4;
+  await renderer.waitForGPU();
+  assert.equal(shadowDraws().length, 1);
+  assert.ok(shadow.matrix.equals(second));
+  assert.deepEqual(shadow.camera.position.toArray(), [0, 0, 3]);
+  shadow.dispose();
+  assert.equal(renderer.info.memory.textures, 3);
+  secondLight.shadow.dispose();
+  assert.equal(renderer.info.memory.textures, 1);
+});
+
+test('queued spot shadows keep the accepted cone and distance alongside a directional light', async t => {
+  const mesh = new T.Mesh(new T.PlaneGeometry(), new T.MeshPhongMaterial());
+  const {renderer, scene, light, camera, shadowDraws} = await fixture(t, mesh, false, {}, {light: new T.SpotLight(), cold: true});
+  mesh.frustumCulled = true;
+  light.position.set(0, 0, 3);
+  light.angle = Math.PI / 4;
+  light.distance = 5;
+  const {shadow} = light;
+  shadow.focus = .5;
+  shadow.aspect = .75;
+  const sun = new T.DirectionalLight();
+  sun.position.set(0, 0, 3);
+  sun.castShadow = true;
+  scene.add(sun);
+  t.after(() => sun.shadow.dispose());
+  const marker = new T.Object3D();
+  renderer.render(scene, camera);
+  assert.equal(renderer.info.render.calls, 3);
+  assert.equal(new T.Object3D().id, marker.id + 1);
+  assert.deepEqual([shadow.camera.fov, shadow.camera.aspect, shadow.camera.far], [45, 1.5, 5]);
+  assert.equal(renderer.info.memory.textures, 4);
+  light.angle = Math.PI / 8;
+  light.distance = 1;
+  renderer.render(scene, camera);
+  assert.equal(renderer.info.render.calls, 2);
+  assert.deepEqual([shadow.camera.fov, shadow.camera.aspect, shadow.camera.far], [22.5, 1.5, 1]);
+  const second = shadow.matrix.clone();
+  light.distance = 5;
+  light.position.x = 7;
+  await renderer.waitForGPU();
+  assert.equal(shadowDraws().length, 3);
+  assert.ok(shadow.matrix.equals(second));
+  assert.equal(shadow.camera.far, 1);
+  shadow.dispose();
+  assert.equal(renderer.info.memory.textures, 2);
+});
+
+test('queued clipping planes reach color and only the shadow draws that accepted them', async t => {
+  const local = new T.Plane(new T.Vector3(0, 1, 0), .3125);
+  const global = new T.Plane(new T.Vector3(1, 0, 0), .625);
+  const material = new T.MeshPhongMaterial({clippingPlanes: [local], clipShadows: true, alphaToCoverage: true});
+  const mesh = new T.Mesh(new T.PlaneGeometry(), material);
+  const {renderer, scene, light, camera, device, shadowDraws} = await fixture(t, mesh, false, {}, {cold: true});
+  const spot = new T.SpotLight();
+  light.position.set(0, 0, 3);
+  spot.position.copy(light.position);
+  spot.castShadow = true;
+  scene.add(spot);
+  t.after(() => spot.shadow.dispose());
+  renderer.localClippingEnabled = true;
+  renderer.clippingPlanes = [global];
+  renderer.render(scene, camera);
+  assert.equal(renderer.info.render.calls, 3);
+  assert.equal(renderer.info.memory.textures, 4);
+  assert.equal(material._listeners.dispose.length, 1);
+  const [releaseVariant] = material._listeners.dispose;
+  local.constant = .65625;
+  global.constant = .875;
+  material.clipShadows = false;
+  material.alphaToCoverage = false;
+  renderer.render(scene, camera);
+  renderer.localClippingEnabled = false;
+  renderer.clippingPlanes = [];
+  local.constant = global.constant = .9375;
+  await renderer.waitForGPU();
+  assert.equal(shadowDraws().length, 4);
+  // Both light cameras and the color camera look along -Z. These planes
+  // retain their exact X/Y normals and constants in all three view spaces.
+  const planes = shadows => device.snapshots.flat().flatMap(draw => {
+    const {group, offsets} = draw.groups.get(0);
+    const {buffer, offset = 0, size} = group.entries.find(entry => entry.binding === 0).resource;
+    if (buffer.label.includes('program-shadows') !== shadows) return [];
+    const bytes = draw.contents.get(buffer);
+    const f = new Float32Array(bytes.buffer, bytes.byteOffset + offset + (offsets[0] ?? 0), size / 4), result = [];
+    for (let i = 0; i < f.length; i += 4) {
+      if (f[i] + f[i + 1] === 1 && f[i + 2] === 0 && [.3125, .625, .65625, .875, .9375].includes(f[i + 3])) result.push(f[i + 3]);
+    }
+    return [result];
+  });
+  assert.deepEqual(planes(true), [[.3125], [.3125], [], []]);
+  assert.deepEqual(planes(false), [[.625, .3125], [.875, .65625]]);
+  material.dispose();
+  assert.equal(material.hasEventListener('dispose', releaseVariant), false);
+  renderer.dispose();
+  assert.equal(material._listeners.dispose.length, 0);
+});
+
+test('queued instanced casters share the accepted matrix ranges with both shadows and color', async t => {
+  const mesh = new T.InstancedMesh(new T.BoxGeometry(), new T.MeshPhongMaterial(), 2);
+  const {renderer, scene, light, camera, device, shadowDraws} = await fixture(t, mesh, false, {}, {cold: true});
+  const spot = new T.SpotLight();
+  light.position.set(0, 0, 3);
+  spot.position.copy(light.position);
+  spot.castShadow = true;
+  scene.add(spot);
+  t.after(() => { mesh.dispose(); spot.shadow.dispose(); });
+  mesh.frustumCulled = true;
+  const {instanceMatrix} = mesh;
+  mesh.setMatrixAt(1, new T.Matrix4().makeTranslation(.25, 0, 0));
+  renderer.render(scene, camera);
+  assert.deepEqual([renderer.info.render.calls, renderer.info.render.triangles], [3, 72]);
+  assert.equal(renderer.info.memory.textures, 4);
+  instanceMatrix.array[12] = 90; // Outside the requested upload range.
+  instanceMatrix.array[28] = .5;
+  instanceMatrix.addUpdateRange(28, 1);
+  instanceMatrix.needsUpdate = true;
+  renderer.render(scene, camera);
+  assert.equal(instanceMatrix.updateRanges.length, 0);
+  mesh.count = 1;
+  instanceMatrix.array[28] = 91;
+  await renderer.waitForGPU();
+  assert.equal(shadowDraws().length, 4);
+  const submitted = device.snapshots.flat().map(draw => {
+    const slot = draw.pipeline.vertex.buffers.findIndex(b => b.stepMode === 'instance' && b.arrayStride === 64);
+    const bytes = draw.contents.get(draw.streams.get(slot));
+    const matrices = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+    return [draw.args[1], matrices[12], matrices[28]];
+  });
+  assert.deepEqual(submitted, [0.25, 0.5].flatMap(x => Array(3).fill([2, 0, x])));
+  assert.equal(mesh.count, 1);
+});
+
+test('a queued point light culls each cube face at the accepted position and range', async t => {
+  const mesh = new T.Mesh(new T.PlaneGeometry(), new T.MeshStandardMaterial());
+  const {renderer, scene, light, camera, shadowDraws} = await fixture(t, mesh, true, {}, {cold: true});
+  const {render, memory} = renderer.info;
+  const pose = light.shadow.camera;
+  const rig = new T.Group();
+  rig.add(light);
+  scene.add(rig);
+  mesh.frustumCulled = true;
+  light.shadow.mapSize.set(16, 16);
+  light.distance = 10;
+  const sample = () => [render.calls, render.triangles, pose.position.x, pose.far];
+  // First face -Z, then the -X/-Z seam, then beyond the bulb's reach.
+  light.position.set(0, 0, 3);
+  renderer.render(scene, camera);
+  assert.deepEqual(sample(), [2, 4, 0, 10]);
+  const target = light.shadow.map;
+  assert.equal(target.isWebGLCubeRenderTarget, true);
+  assert.equal(memory.textures, 2);
+  rig.position.x = 3;
+  renderer.render(scene, camera);
+  assert.deepEqual(sample(), [3, 6, 3, 10]);
+  light.distance = 1;
+  renderer.render(scene, camera);
+  assert.deepEqual(sample(), [1, 2, 3, 1]);
+  rig.position.x = 0;
+  light.position.set(0, 0, -5);
+  light.distance = 50;
+  await renderer.waitForGPU();
+  assert.deepEqual(sample(), [1, 2, 3, 1]);
+  assert.equal(light.shadow.map, target);
+  assert.equal(shadowDraws().length, 3);
+  assert.equal(memory.textures, 2);
+  light.shadow.dispose();
+  assert.equal(memory.textures, 1);
+});
+
+test('a queued cutout shares each accepted image between point shadows and color', async t => {
+  const alphaMap = new T.DataTexture(new Uint8Array([0, 31, 0, 255]), 1, 1);
+  alphaMap.needsUpdate = true;
+  alphaMap.repeat.y = 4.5;
+  const mesh = new T.Mesh(new T.PlaneGeometry(), new T.MeshPhongMaterial({alphaMap, alphaTest: .5}));
+  const {renderer, device, scene, camera, light, shadowDraws} = await fixture(t, mesh, true, {}, {cold: true});
+  t.after(() => alphaMap.dispose());
+  light.shadow.mapSize.set(16, 16);
+  const writes = [];
+  device.queue.writeTexture = ({texture}, bytes) => {
+    if (texture.width === 1 && texture.height === 1) writes.push(bytes[1]);
+  };
+  const {render, memory} = renderer.info;
+  const previous = Math.random;
+  let calls = 0;
+  Math.random = () => { calls++; return previous(); };
+  try {
+    renderer.render(scene, camera);
+    assert.deepEqual([render.calls, render.triangles, memory.textures], [7, 14, 2]);
+    assert.equal(alphaMap.matrix.elements[4], 4.5);
+    const accepted = calls;
+    alphaMap.image.data[1] = 191;
+    alphaMap.needsUpdate = true;
+    renderer.render(scene, camera);
+    alphaMap.image.data[1] = 255;
+    mesh.material.alphaTest = 0;
+    mesh.material.dispose();
+    assert.equal(mesh.material._listeners?.dispose?.length ?? 0, 0);
+    await renderer.waitForGPU();
+    assert.equal(calls, accepted, 'preparation must reuse the accepted distance material');
+  } finally { Math.random = previous; }
+  assert.deepEqual(writes, [31, 191]);
+  assert.equal(shadowDraws().length, 12);
+  assert.equal(memory.textures, 2);
+  alphaMap.dispose();
+  assert.equal(memory.textures, 1);
+});
+
+test('an off-camera cutout samples only the version visible to the point light', async t => {
+  const alphaMap = new T.DataTexture(new Uint8Array([0, 23, 0, 255]), 1, 1);
+  alphaMap.needsUpdate = true;
+  const mesh = new T.Mesh(new T.PlaneGeometry(), new T.MeshPhongMaterial({alphaMap, alphaTest: .5}));
+  const {renderer, device, scene, camera, light, shadowDraws} = await fixture(t, mesh, true, {}, {cold: true});
+  t.after(() => alphaMap.dispose());
+  const writes = [];
+  device.queue.writeTexture = ({texture}, bytes) => {
+    if (texture.width === 1 && texture.height === 1) writes.push(bytes[1]);
+  };
+  mesh.frustumCulled = true;
+  mesh.position.x = 8;
+  light.position.set(8, 0, 3);
+  light.distance = 10;
+  renderer.render(scene, camera);
+  assert.equal(renderer.info.render.calls, 1);
+  assert.equal(renderer.info.memory.textures, 2);
+  mesh.position.x = 30;
+  alphaMap.image.data[1] = 72;
+  alphaMap.needsUpdate = true;
+  renderer.render(scene, camera);
+  assert.equal(renderer.info.render.calls, 0);
+  await renderer.waitForGPU();
+  assert.deepEqual(writes, [23]);
+  assert.equal(shadowDraws().length, 1);
+});
+
+for (const autoReset of [false, true])
+test(`WebGL filters the environment after both sun cascades (autoReset=${autoReset})`, async t => {
+  const mesh = new T.Mesh(new T.PlaneGeometry(), new T.MeshStandardMaterial());
+  const {renderer, scene, camera, shadowDraws} = await fixture(t, mesh, false, {}, {light: new SunLight(), cold: true});
+  const sky = new T.DataTexture(new Uint16Array(64 * 32 * 4), 64, 32, T.RGBAFormat, T.HalfFloatType);
+  sky.mapping = T.EquirectangularReflectionMapping;
+  sky.needsUpdate = true;
+  scene.environment = sky;
+  t.after(() => sky.dispose());
+  const {info} = renderer;
+  info.autoReset = autoReset;
+  const counts = () => [info.render.frame, info.render.calls, info.render.triangles];
+  renderer.render(scene, camera);
+  assert.deepEqual(counts(), autoReset ? [14, 2, 14] : [14, 16, 162]);
+  renderer.render(scene, camera);
+  assert.deepEqual(counts(), autoReset ? [15, 3, 6] : [15, 19, 168]);
+  await renderer.waitForGPU();
+  assert.deepEqual(counts(), autoReset ? [15, 3, 6] : [15, 19, 168]);
+  assert.equal(shadowDraws().length, 4);
 });
 
 for (const Light of [T.DirectionalLight, T.SpotLight]) for (const type of [T.PCFShadowMap, T.BasicShadowMap])
@@ -240,6 +591,139 @@ test('program materials follow the current projection when a shadow light change
   f.light.castShadow = true;
   assert.equal(await draws(), 1);
   assert.equal(callbacks, 1);
+});
+
+for (const mode of ['fog', 'bump', 'receiver'])
+test(`queued single program shadow publishes its first map and keeps it when frozen: ${mode}`, async t => {
+  const material = mode === 'bump' ? new T.MeshPhongMaterial() : new T.MeshStandardMaterial();
+  const mesh = new T.Mesh(new T.BoxGeometry(), material);
+  mesh.receiveShadow = true;
+  const light = mode === 'receiver' ? new T.DirectionalLight() : new T.SpotLight();
+  const {renderer, scene, camera, shadowDraws, device} = await fixture(t, mesh, false, {}, {light, cold: true});
+  renderer.shadowMap.type = T.PCFShadowMap;
+  if (mode === 'fog') scene.fog = new T.Fog(0x443333, 1, 4);
+  if (mode === 'bump') {
+    const bump = new T.DataTexture(new Uint8Array(16), 2, 2);
+    bump.needsUpdate = true;
+    material.bumpMap = bump;
+    t.after(() => bump.dispose());
+  }
+  if (mode === 'receiver') {
+    const floor = new T.Mesh(new T.PlaneGeometry(), new T.ShadowMaterial());
+    floor.receiveShadow = true;
+    scene.add(floor);
+    t.after(() => { floor.geometry.dispose(); floor.material.dispose(); });
+  }
+  const marker = new T.Object3D();
+  renderer.render(scene, camera);
+  const target = light.shadow.map;
+  assert.equal(renderer.info.render.calls, mode === 'receiver' ? 3 : 2);
+  assert.equal(renderer.info.memory.textures, 3);
+  assert.deepEqual(light.shadow.camera.position.toArray(), [1, 2, 3]);
+  assert.equal(target.depthTexture.compareFunction, T.LessEqualCompare);
+  light.position.set(-3, 2, -1);
+  light.shadow.autoUpdate = false;
+  scene.fog = null;
+  if (mode === 'bump') material.bumpMap = null;
+  material.needsUpdate = true;
+  renderer.render(scene, camera);
+  await renderer.waitForGPU();
+  assert.equal(new T.Object3D().id, marker.id + 1, 'no throwaway light during either scan');
+  assert.equal(light.shadow.map, target);
+  assert.deepEqual(light.shadow.camera.position.toArray(), [1, 2, 3]);
+  assert.equal(shadowDraws().length, 1);
+  const depth = device.submissions.flat(2).find(p => !p.desc.colorAttachments.length).desc.depthStencilAttachment.view.texture;
+  const samplesDepth = draw => [...draw.groups.values()].some(({group}) =>
+    group.entries.some(e => e.resource?.texture === depth));
+  const colors = () => device.snapshots.flat().filter(d => d.pipeline.fragment?.targets.length);
+  assert.ok(colors().every(samplesDepth), 'both color frames sample the one published depth map');
+  await renderer.renderAsync(scene, camera);
+  assert.ok(colors().at(-1) && samplesDepth(colors().at(-1)), 'the warm receiver still uses that map');
+  assert.equal(shadowDraws().length, 1);
+});
+
+test('live ShadowMaterial receivers see the first allocated map and its resident attachments', async t => {
+  const mesh = new T.Mesh(new T.BoxGeometry(), new T.MeshStandardMaterial());
+  const {scene, light, renderer, render, shadowDraws} = await fixture(t, mesh);
+  const floor = new T.Mesh(new T.PlaneGeometry(), new T.ShadowMaterial());
+  floor.receiveShadow = true;
+  scene.add(floor);
+  t.after(() => { floor.geometry.dispose(); floor.material.dispose(); });
+  const observations = [];
+  floor.onAfterRender = r => observations.push([light.shadow.map, r.info.memory.textures]);
+  const texture = new T.Texture(), marker = new T.Object3D();
+  t.after(() => texture.dispose());
+  await render();
+  const target = light.shadow.map;
+  assert.equal(target.depthTexture.id, texture.id + 3, 'the shadow precedes the color lookup texture');
+  assert.equal(new T.Object3D().id, marker.id + 1, 'no trial light or camera');
+  await render();
+  assert.equal(shadowDraws().length, 2);
+  assert.equal(observations.length, 2);
+  for (const [map, count] of observations) {
+    assert.equal(map, target);
+    assert.equal(count, 3);
+  }
+  assert.equal(renderer.info.memory.textures, 3);
+  light.shadow.dispose();
+  assert.equal(renderer.info.memory.textures, 1);
+});
+
+test('queued VSM publishes each blur target before the next light and counts receiver-only geometry', async t => {
+  const material = new T.MeshPhongMaterial();
+  const mesh = new T.Mesh(new T.BoxGeometry(), material);
+  const {scene, light, camera, renderer, device, shadowDraws} = await fixture(t, mesh, false, {}, {cold: true});
+  const receiver = new T.Mesh(new T.PlaneGeometry(), material);
+  receiver.receiveShadow = true;
+  const spot = new T.SpotLight();
+  spot.position.copy(light.position);
+  spot.castShadow = true;
+  scene.add(receiver, spot);
+  t.after(() => { receiver.geometry.dispose(); spot.shadow.dispose(); });
+  const marker = new T.Texture();
+  t.after(() => marker.dispose());
+  renderer.shadowMap.type = T.VSMShadowMap;
+  const {render, memory} = renderer.info;
+  renderer.render(scene, camera);
+  // Two casters (including the receiver), one vertical and one horizontal
+  // blur per light. All four filters share a single full-screen triangle.
+  assert.deepEqual([render.calls, render.triangles, memory.geometries, memory.textures], [10, 46, 3, 6]);
+  const ids = () => [light.shadow, spot.shadow].flatMap(s =>
+    [s.map.texture, s.map.depthTexture, s.mapPass.texture].map(t => t.id - marker.id));
+  assert.deepEqual(ids(), [2, 3, 5, 7, 8, 10]);
+  assert.equal(material.version, 2, 'one invalidation per mesh using the shared material');
+  spot.shadow.autoUpdate = false;
+  light.shadow.blurSamples = 5;
+  renderer.render(scene, camera);
+  assert.deepEqual([render.calls, render.triangles], [6, 30]);
+  light.shadow.blurSamples = 9;
+  await renderer.waitForGPU();
+  assert.equal(material.version, 2);
+  assert.deepEqual(ids(), [2, 3, 5, 7, 8, 10]);
+  assert.equal(shadowDraws().length, 6);
+  const momentPasses = device.passes.filter(p => p.desc.colorAttachments[0]?.view.texture.format === 'rg16float');
+  assert.equal(momentPasses.length, 6);
+  light.shadow.dispose();
+  assert.equal(memory.textures, 3);
+  spot.shadow.dispose();
+  assert.equal(memory.textures, 0);
+});
+
+test('queued VSM leaves an effectful material invalidation on the live path before map allocation', async t => {
+  const seen = [];
+  class Material extends T.MeshPhongMaterial {
+    set needsUpdate(value) {
+      seen.push([this, light.shadow.map]);
+      light.shadow.mapSize.set(32, 16);
+      super.needsUpdate = value;
+    }
+  }
+  const mesh = new T.Mesh(new T.BoxGeometry(), new Material());
+  const {light, renderer, render} = await fixture(t, mesh, false, {}, {cold: true});
+  renderer.shadowMap.type = T.VSMShadowMap;
+  await render();
+  assert.deepEqual(seen, [[mesh.material, null]]);
+  assert.deepEqual([light.shadow.map.width, light.shadow.mapPass.height], [32, 16]);
 });
 
 test('forward Studio uses both VSM moment filters for a single ordinary directional caster', async t => {

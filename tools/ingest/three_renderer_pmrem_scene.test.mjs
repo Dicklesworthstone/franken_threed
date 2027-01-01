@@ -222,15 +222,21 @@ test('initialized fromScene returns a real owned target and captures the actual 
  const {renderer,device}=fixture(t);await renderer.init();
  const environment=new RoomEnvironment(),generator=new Generator(renderer),selected=new T.WebGLRenderTarget(8,8);
  const instance=environment.children.find(object=>object.isInstancedMesh);assert.equal(instance.count,6);
+ const hidden=new T.Mesh(new T.PlaneGeometry(),instance.material),far=new T.Mesh(new T.BoxGeometry(),instance.material);
+ hidden.visible=false;far.position.x=1e5;environment.add(hidden,far);
  renderer.setRenderTarget(selected);renderer.setClearDepth(.25);renderer.autoClear=true;renderer.toneMapping=T.ACESFilmicToneMapping;
  const background=new T.Color(0.25,0.125,0.5);environment.background=background;renderer.xr.enabled=true;
  const output=generator.fromScene(environment,0.04,0.1,100,{size:16,renderTarget:selected});
+ const planes=generator._generator._lodMeshes.length;
+ assert.equal(renderer.info.memory.geometries,planes+2,'one shared room geometry, one background box and the actual filter meshes');
  assert.equal(output.isWebGLRenderTarget,true);assert.notEqual(output,selected);
  assert.deepEqual([output.width,output.height],[336,64]);assert.equal(output.texture.mapping,T.CubeUVReflectionMapping);
  assert.equal(renderer.getRenderTarget(),selected);assert.equal(renderer.getClearDepth(),.25);assert.equal(renderer.xr.enabled,true);
  assert.equal(renderer.toneMapping,T.ACESFilmicToneMapping);assert.equal(renderer.autoClear,true);assert.equal(environment.background,background);
  renderer.xr.enabled=false;instance.count=0;instance.instanceMatrix.array.fill(0);environment.dispose();instance.dispose();environment.clear();
+ assert.equal(renderer.info.memory.geometries,planes+1);
  generator.dispose();await drain(renderer);
+ assert.equal(renderer.info.memory.geometries,0);
  assert.equal(device.passes[0].desc.depthStencilAttachment.depthClearValue,1,'fresh normal depth is initialized independently of renderer clear depth');
  const draws=device.snapshots.flat();assert.ok(draws.some(draw=>draw.args[1]===6),'captured six CPU instances survive mutation');
  assert.ok(draws.some(draw=>draw.pipeline.fragment.module.code.includes('PMREM')) || draws.length>30);
@@ -560,6 +566,24 @@ test('ordinary Basic skin captures feed distinct accepted palettes to the existi
 });
 
 
+test('ordinary queued Basic draws send distinct poses and only requested vertex edits to the GPU deformer',async t=>{
+ const {renderer,device,release}=fixture(t,{deferred:true}),f=skinnedEnvironment(),records=recordDeformations(device);
+ f.mesh.material.dispose();f.mesh.material=new T.MeshBasicMaterial({side:T.DoubleSide});
+ const camera=new T.PerspectiveCamera(60,1,.1,20);camera.position.z=5;
+ const position=f.mesh.geometry.attributes.position;
+ t.after(()=>{f.mesh.geometry.dispose();f.mesh.material.dispose();f.skeleton.dispose();});
+ f.tip.rotation.z=.3;renderer.render(f.scene,camera);
+ position.array[0]=20;
+ f.tip.rotation.z=-.6;renderer.render(f.scene,camera);
+ position.array[0]=30;position.needsUpdate=true;
+ f.tip.rotation.z=.9;renderer.render(f.scene,camera);
+ position.array[0]=40;f.tip.rotation.z=1.5;
+ release();await drain(renderer);
+ assert.deepEqual(records.map(({vertices})=>vertices[0]),[.5,.5,30]);
+ assert.deepEqual(records.map(({palette})=>palette[16]),[.3,-.6,.9].map(angle=>Math.fround(Math.cos(angle))));
+ assert.equal(f.skeleton.boneTexture.version,3);
+});
+
 test('ordinary GPU skinning cannot silently replace PMREM upload history with unmarked CPU edits',async t=>{
  const {renderer,device}=fixture(t),f=skinnedEnvironment(),generator=new Generator(renderer),records=recordDeformations(device);
  f.mesh.material.dispose();f.mesh.material=new T.MeshBasicMaterial({side:T.DoubleSide});
@@ -756,6 +780,35 @@ test('ordinary Basic morph captures feed accepted target histories and live weig
  assert.ok(records.filter(record=>record.weights[0]===.5).every(record=>record.morphs[0]===98.5),
   'geometry disposal establishes a fresh same-count morph generation');
  assert.equal(renderer._passSnapshots.allocatedBytes,0);first.dispose();second.dispose();reused.dispose();
+});
+
+test('ordinary queued Basic morphs use the accepted atlas until geometry disposal',async t=>{
+ const {renderer,device,release}=fixture(t,{deferred:true}),f=morphedEnvironment(),records=recordDeformations(device);
+ f.mesh.material.dispose();f.mesh.material=new T.MeshBasicMaterial();
+ const targets=f.geometry.morphAttributes,second=f.target.clone(),normal=targets.normal[0].clone();
+ second.setX(0,-.5);normal.setXYZ(0,0,1,0);
+ targets.position.push(second);targets.normal.push(normal);
+ f.mesh.updateMorphTargets();f.mesh.morphTargetInfluences[0]=.25;
+ const camera=new T.PerspectiveCamera(60,1,.1,20);camera.position.z=5;
+ t.after(()=>{f.geometry.dispose();f.mesh.material.dispose();});
+ renderer.render(f.scene,camera);
+ assert.equal(renderer.info.memory.textures,1);
+ f.target.array[0]=99;f.target.needsUpdate=true;f.mesh.morphTargetInfluences[0]=.875;
+ renderer.render(f.scene,camera);
+ f.geometry.dispose();f.mesh.morphTargetInfluences[0]=.5;
+ assert.equal(renderer.info.memory.textures,0);
+ renderer.render(f.scene,camera);
+ f.target.array[0]=77;
+ release();await drain(renderer);
+ assert.equal(renderer.info.memory.textures,1);
+ assert.deepEqual(records.map(r=>r.weights[0]),[.25,.875,.5]);
+ const first=Math.fround(.8)-.5;
+ assert.deepEqual(records.map(r=>r.morphs[0]),[first,first,98.5]);
+ const layer=f.target.count*9;
+ for(const {morphs} of records){
+  assert.equal(morphs[layer],-1);
+  assert.deepEqual([...morphs.slice(layer+3,layer+6)],[-1,1,0]);
+ }
 });
 
 test('ordinary program morph residency cannot be silently replaced by a first PMREM capture',async t=>{

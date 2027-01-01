@@ -99,17 +99,27 @@ test('ordinary index residency also survives an onUpload array release', t => {
   const g = createGpuBufferGeometry(f.device, {attributes: {position}, index}); f.cleanup.push(() => g.dispose());
   assert.doesNotThrow(() => g.update()); assert.equal(g.bufferBytes, 44);
 });
-async function faceFixture(t, {ids = true, maxBytes, limits, both = true} = {}) {
+async function faceFixture(t, {ids = true, maxBytes, limits, both = true, smooth = false, bump = false} = {}) {
   const f = fixture(t, {maxBytes, data: [1, 3, 0, 2, 65535, 2, 0, 3]});
   Object.assign(f.device.limits, limits);
+  const varying = bump ? 'vBumpMapUv' : smooth ? 'vNormal' : 'vViewPosition';
+  const type = bump ? 'vec2' : 'vec3';
   const program = compileEsslProgram(
     `#version 300 es
-    in vec3 position; in vec3 normal; out vec3 vViewPosition;
-    void main() { vViewPosition = position + normal; gl_Position = vec4(position, ${ids ? 'float(gl_VertexID)' : '1.0'}); }`,
+    in vec3 position; in vec3 normal; out ${type} ${varying};
+    void main() { ${varying} = ${type}(position + normal); gl_Position = vec4(position, ${ids ? 'float(gl_VertexID)' : '1.0'}); }`,
     `#version 300 es
-    precision highp float; in vec3 vViewPosition; out vec4 color;
-    void main() { color = vec4(normalize(cross(dFdx(vViewPosition), ${both ? 'dFdy(vViewPosition)' : 'vViewPosition'})), 1.0); }`);
-  assert.equal(!!program.reflection.viewPositionDerivatives, both);
+    precision highp float; in ${type} ${varying}; out vec4 color;
+    void main() { ${bump ? `
+      color = vec4(dFdx(vBumpMapUv), ${both ? 'dFdy(vBumpMapUv)' : 'vBumpMapUv'});` : smooth ? `
+      vec3 nonPerturbedNormal = normalize(vNormal);
+      vec3 dxy = max(abs(dFdx(nonPerturbedNormal)), abs(${both ? 'dFdy(nonPerturbedNormal)' : 'nonPerturbedNormal'}));
+      color = vec4(dxy, 1.0);` : `
+      color = vec4(normalize(cross(dFdx(vViewPosition), ${both ? 'dFdy(vViewPosition)' : 'vViewPosition'})), 1.0);`}
+    }`);
+  assert.equal(!!program.reflection.viewPositionDerivatives, !smooth && !bump && both);
+  assert.equal(!!program.reflection.normalDerivatives, smooth && both);
+  assert.equal(!!program.reflection.bumpDerivatives, bump && both);
   f.source.attributes.position = attribute(Float32Array.from({length: 12}, (_, i) => i), {itemSize:3, count:4});
   const gpu = createGpuProgramGeometry(f.device, f.source, program.reflection.attributes, {sceneOwnedBuffers:true});
   f.cleanup.push(() => gpu.dispose());
@@ -136,6 +146,18 @@ test('view derivatives keep source vertex IDs across restarts, winding changes a
   assert.deepEqual(ids(f.draw()), [1, 0, 2, 2, 0, 3]);
   assert.deepEqual(ids(a), [3, 0, 2, 2, 0, 3]);
   assert.equal(a.vertexBuffers[2].dead, false);
+});
+for (const bump of [false, true])
+test(`r186 ${bump ? 'bump mapping' : 'geometry roughness'} uses independent corners with source IDs only for paired derivatives`, async t => {
+  for (const ids of [false, true]) {
+    const f = await faceFixture(t, {smooth: !bump, bump, ids}), c = f.draw();
+    assert.equal(c.indexBuffer, null);
+    assert.equal(c.count, 6);
+    assert.equal(c.vertexBuffers.length, ids ? 3 : 2);
+    if (ids) assert.deepEqual([...new Uint32Array(c.vertexBuffers.at(-1).bytes.buffer)], [3, 0, 2, 2, 0, 3]);
+  }
+  const single = await faceFixture(t, {smooth: !bump, bump, both: false});
+  assert.deepEqual(words(single.draw()), [3, 0, 2, 2, 0, 3]);
 });
 test('view derivatives without IDs reuse the normal vertex layout and preserve default attributes', async t => {
   const f = await faceFixture(t, {ids: false}), c = f.draw();

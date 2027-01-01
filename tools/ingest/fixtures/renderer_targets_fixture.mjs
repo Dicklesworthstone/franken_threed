@@ -3,7 +3,9 @@
 import {targetDevice} from './target_residency_fixture.mjs';
 import * as T from '../../../upstream/three.js/build/three.webgpu.js';
 export {createThreeProgramShadowState} from '../three_program_shadows.mjs';
-export {intersectsDaylightMesh} from '../three_scene.mjs';
+export {createThreeProgramBackgroundBox, intersectsDaylightMesh} from '../three_scene.mjs';
+export {threeProgramDFGLUT} from '../three_program.mjs';
+export {pmremSourceComplete, pmremSourceKind} from '../three_program_pmrem.mjs';
 // The recorder models target allocation. Use actual r186 scene, projection,
 // layer and color semantics as the public facade captures each request.
 export {T};

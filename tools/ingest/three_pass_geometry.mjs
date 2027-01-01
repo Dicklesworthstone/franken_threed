@@ -1,6 +1,6 @@
 import {threeMorphTargets, bindThreeMorphTargets, linkThreeMorphTargets} from './three_program.mjs';
 import {linkDracoOcclusion} from './asset_gi_bake.mjs';
-import {liveUploadArray, notifyWebGLAttributeUpload} from './gpu_buffer_geometry.mjs';
+import {liveUploadArray, notifyWebGLAttributeUpload, retainWebGLGeometryAttributes} from './gpu_buffer_geometry.mjs';
 import {privateInterleavedBuffer} from './three_node_attributes.mjs';
 
 /** Private geometry selectors for queued WebGL draws. The shared upload owner
@@ -9,6 +9,7 @@ import {privateInterleavedBuffer} from './three_node_attributes.mjs';
  * arrays remain untouched. Disposal retires a generation after its queued uses. */
 export function createThreePassGeometry(three, history, {maxGeometries = 4096, maxBytes = 128 * 1024 * 1024} = {}) {
   const sources = new Map(), states = new Set(), views = new WeakMap();
+  const morphViews = new WeakMap();
   let edgeBytes = 0, previewBytes = 0;
   const fail = message => { throw Object.assign(new Error(`GEOMETRY_GPU_HISTORY: ${message}`), {code: 'GEOMETRY_GPU_HISTORY'}); };
   const data = (object, key) => {
@@ -113,9 +114,7 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
         fail('Queued morph geometry requires ordinary target selectors');
       morphAttributes[name] = list.map(source => {
         const entry = attribute(source); morphEntries.push(entry);
-        // The accepted atlas owns the numeric data. Shader assembly only needs
-        // these fixed selectors; never duplicate its packing or upload rules.
-        return Object.create(source, {itemSize: {value: entry.fields.itemSize}, count: {value: entry.count}});
+        return entry;
       });
     }
     const values = (Object.keys(attributes).length + morphEntries.length) * 16 + groups.length * 3 + 4;
@@ -131,7 +130,7 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
     if (!Number.isSafeInteger(morphBytes) || morphBytes > maxBytes) fail('Queued morph atlas capacity exceeded');
     const shape = {source, attributes: selected, all: selected.map(([, entry]) => entry),
       values, vertexUploads, groups: selectedGroups, drawRange: range,
-      morphAttributes, morphEntries, morphBytes, morphTargetsRelative: data(source, 'morphTargetsRelative') === true,
+      morphAttributes, morphEntries, morphBytes, morphStride, morphTargetsRelative: data(source, 'morphTargetsRelative') === true,
       instanced: data(source, 'isInstancedBufferGeometry') === true, instanceCount: data(source, 'instanceCount')};
     selectIndex(shape);
     return shape;
@@ -148,9 +147,28 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
     a.attributes.every(([name, entry], i) => name === b.attributes[i][0] && sameAttribute(entry, b.attributes[i][1])) &&
     (a.index === null ? b.index === null : b.index !== null && sameAttribute(a.index, b.index));
   const sameAttribute = (a, b) => a.source === b.source && a.owner === b.owner && a.key === b.key && a.array.constructor === b.array.constructor;
+  // Compute and ShaderLib must see the same generation. Expose the atlas's
+  // packed RGBA texels as ordinary attributes, excluding end-of-layer padding.
+  function atlasAttributes(shape, morph) {
+    let attributes = morphViews.get(morph);
+    if (attributes) return attributes;
+    const {data, width, height} = morph.texture.image, stride = shape.morphStride * 4;
+    const layers = [], offsets = {position: 0, normal: 4, color: 8};
+    attributes = {};
+    for (const [name, list] of Object.entries(shape.morphAttributes))
+      attributes[name] = list.map(({count, fields}, i) => {
+        const start = i * width * height * 4;
+        const buffer = layers[i] ??= privateInterleavedBuffer(three, data.subarray(start, start + count * stride), stride);
+        return new three.InterleavedBufferAttribute(buffer, fields.itemSize, offsets[name]);
+      });
+    morphViews.set(morph, attributes);
+    return attributes;
+  }
   function retire(state, force = false) {
     if (!state || state.closed) return;
     state.retired = true;
+    state.releaseInputs?.();
+    state.releaseInputs = null;
     if (force || !state.refs) {
       state.closed = true; retireWire(state); bindThreeMorphTargets(three, state.view, null);
       state.view.dispatchEvent({type: 'dispose'}); states.delete(state);
@@ -355,11 +373,16 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
     for (const entry of shape.all) arrays.set(entry.owner, {array: accepted.get(entry.owner), count: entry.count});
     const morph = shape.morphSelected && shape.morphBytes ? threeMorphTargets(three, shape.source) : null;
     let released = false;
-    return {view: state.view,
+    return {view: state.view, morphAtlas: morph?.texture,
       install() {
         if (released || state.closed) fail('Queued geometry was released before submission');
+        // Private pose attributes still own the original WebGL upload
+        // history. A PMREM capture must not reread unmarked CPU edits.
+        if (shape.deformed && history.device && !state.retired && !state.releaseInputs)
+          state.releaseInputs = retainWebGLGeometryAttributes(history.device,
+            [...state.owners.keys(), ...shape.morphEntries.map(entry => entry.owner)]);
         state.view.attributes = state.attributes; state.view.index = state.index;
-        state.view.morphAttributes = morph ? shape.morphAttributes : {};
+        state.view.morphAttributes = morph ? atlasAttributes(shape, morph) : {};
         state.view.morphTargetsRelative = shape.morphTargetsRelative;
         bindThreeMorphTargets(three, state.view, morph);
         state.view.groups = shape.groups; state.view.drawRange = shape.drawRange; state.view.instanceCount = shape.instanceCount;

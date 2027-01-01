@@ -52,7 +52,7 @@ export function pmremSourceComplete(T, texture) {
 export function cubeSourceComplete(T, texture) { return pmremSourceKind(T, texture) === 'equirect' && !!texture.image && texture.image.height > 0; }
 
 /** bindingOf(texture) -> {view, sampler} for a source texture (the scene's texture owner). */
-export function createThreeProgramPMREM({three: T, device, bindingOf, label = 'f3d-pmrem'}) {
+export function createThreeProgramPMREM({three: T, device, bindingOf, recorded, label = 'f3d-pmrem'}) {
   const host = createHost();
   const generator = new T.PMREMGenerator(host);
   const done = new Map(), outputs = new Map(), targets = new Map(), programs = new Map(), retired = [], cubes = new Map(), scenes = new Map();
@@ -60,7 +60,7 @@ export function createThreeProgramPMREM({three: T, device, bindingOf, label = 'f
   const residencies = new Map(), scenePipelines = new Map(), frustum = new T.Frustum(), projScreen = new T.Matrix4(), zVector = new T.Vector3();
   const stopped = new Promise(resolve => { stop = resolve; });
   const lost = info => dispose(new ThreeProgramPMREMError('DEVICE_LOST', info?.message ?? 'device lost'));
-  const deviceLoss = device.lost;
+  const deviceLoss = device?.lost;
   const unsubscribe = deviceLoss?.then && subscribeGpuDeviceLoss(deviceLoss, lost, lost);
   const live = () => { if (failure) throw failure; };
   const gpuError = error => fail('GPU', error.message);
@@ -85,7 +85,7 @@ export function createThreeProgramPMREM({three: T, device, bindingOf, label = 'f
 
   /** The renderer calls PMREMGenerator and CubeCamera make, recorded in order. */
   function createHost() {
-    let target = null, face = 0, recording = null;
+    let target = null, face = 0, recording = null, firstDraw;
     return {
       isWebGLRenderer: true, coordinateSystem: T.WebGLCoordinateSystem,
       autoClear: true, toneMapping: T.NoToneMapping, xr: {enabled: false},
@@ -108,8 +108,10 @@ export function createThreeProgramPMREM({three: T, device, bindingOf, label = 'f
         scene.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse, scene.matrixWorld);
         scene.normalMatrix.getNormalMatrix(scene.modelViewMatrix);
         recording.push(record(target, face, scene, camera, this.autoClear));
+        if (recording.length === 1) firstDraw?.();
       },
-      begin() { recording = []; }, end() { const r = recording; recording = null; return r; },
+      begin(accept) { recording = []; firstDraw = accept; },
+      end() { const r = recording; recording = null; firstDraw = null; return r; },
     };
   }
   function program(material, mesh) {
@@ -320,7 +322,7 @@ export function createThreeProgramPMREM({three: T, device, bindingOf, label = 'f
    * mips of targets that ask for them (WebGL generateMipmap; box-filtered).
    * Targets with a depth buffer get a depth24plus attachment per layer, cleared
    * to 1.0 on first use (WebGL initializes depth attachments) or by autoClear. */
-  async function execute(draws, outputFilter = linearFilter) {
+  async function execute(draws, read, outputFilter = linearFilter) {
     const owned = [], borrowed = [], external = new Map();
     const checks = [], pending = new Map(), allocated = new Map();
     let retiring = false, newConstant, newDfg;
@@ -386,7 +388,7 @@ export function createThreeProgramPMREM({three: T, device, bindingOf, label = 'f
         }
         let b = external.get(t);
         if (!b) {
-          b = bindingOf(t);
+          b = read(t);
           if (!b?.view || !b.sampler) fail('TEXTURE', 'Offscreen source texture has no binding');
           // Public render targets can resize/dispose while a pipeline compiles.
           // Keep the accepted native generation alive and validate it again at
@@ -553,23 +555,37 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
       pass.setPipeline(m.pipeline); pass.setBindGroup(0, group); pass.draw(3); pass.end();
     }
   }
-  /** Run r186 PMREMGenerator for one complete source and execute its passes. */
-  async function generate(source) {
+  // A queued WebGL render can reach the material before a device exists.
+  // Run the source helper now and keep its per-draw uniforms for submission.
+  function recordTexture(source, destination) {
     live();
     const kind = pmremSourceKind(T, source);
     if (kind === 'direct') fail('SOURCE', 'Expected an equirectangular or cube environment');
-    const previous = done.get(source), version = source.pmremVersion;
-    const versioned = source.isRenderTargetTexture && version !== (previous?.target.texture.pmremVersion ?? 0);
     let target, draws;
     host.begin();
-    try { target = kind === 'equirect' ? generator.fromEquirectangular(source, previous?.target) : generator.fromCubemap(source, previous?.target); }
+    try { target = kind === 'equirect' ? generator.fromEquirectangular(source, destination) : generator.fromCubemap(source, destination); }
     finally { draws = host.end(); }
-    const sampler = await execute(draws);
+    return {target, draws};
+  }
+  /** Run r186 PMREMGenerator for one complete source and execute its passes. */
+  async function generate(source, read = bindingOf) {
+    live();
+    const packet = recorded?.(source, true);
+    // Disposal can precede publication of the previous queued bake. Its
+    // listener could not have seen that event. The new recording owns a
+    // distinct output even though the public source identity is unchanged.
+    const resident = done.get(source);
+    if (packet && resident && packet.target !== resident.target) resident.release();
+    const previous = done.get(source), version = source.pmremVersion;
+    const versioned = source.isRenderTargetTexture && version !== (previous?.target.texture.pmremVersion ?? 0);
+    const {target, draws} = packet || recordTexture(source, previous?.target);
+    // execute resolves sampler descriptors to device-local objects. A second
+    // scene may still need the same immutable source recording.
+    const sampler = await execute(packet ? draws.map(draw => ({...draw})) : draws, read);
     live();
     target.texture.pmremVersion = version;
     const out = targetTexture(target);
-    // Targets PMREMGenerator no longer holds (a resized ping-pong) are released.
-    for (const [rt, t] of targets) if (rt !== target && rt !== generator._pingPongRenderTarget && ![...done.values(), ...cubes.values(), ...scenes.values()].some(e => e.target === rt)) { t.texture.destroy(); t.depth?.destroy(); targets.delete(rt); }
+    releaseTemporaryTargets(target);
     // WebGLEnvironments reuses its existing target for versioned GPU inputs.
     // Keeping the binding identity also avoids rebuilding receiver programs.
     const entry = previous ?? {target, binding: {view: out.view, sampler, sampleType: 'float'}};
@@ -577,11 +593,20 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
       done.set(source, entry); outputs.set(target.texture, entry);
       // r186 installs its source-disposal listener only in the initial image-
       // readiness branch. An initial versioned render-target bake skips it.
-      if (!versioned) releaseWith(source, done, entry);
+      if (!versioned) releaseWith(source, done, entry, packet?.lifetime);
     }
     return target.texture;
   }
-  function releaseWith(source, map, entry) {
+  function releaseTemporaryTargets(target) {
+    // Retired outputs can still be bound until prepare publishes. Only
+    // collect() can release them, even if another bake has already run.
+    const keep = new Set([target, generator._pingPongRenderTarget, ...retired]);
+    for (const map of [done, cubes, scenes]) for (const entry of map.values()) keep.add(entry.target);
+    for (const [rt, t] of targets) if (!keep.has(rt)) {
+      t.texture.destroy(); t.depth?.destroy(); targets.delete(rt);
+    }
+  }
+  function releaseWith(source, map, entry, lifetime) {
     const onDispose = () => {
       entry.unlink();
       if (map.get(source) !== entry) return;
@@ -590,13 +615,20 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
       retired.push(entry.target);
       entry.target.dispose();
     };
-    entry.unlink = () => source.removeEventListener('dispose', onDispose);
-    source.addEventListener('dispose', onDispose);
+    entry.release = onDispose;
+    if (lifetime) {
+      // The recorder observes disposal even before the first GPU bake.
+      entry.unlink = () => lifetime.releases.delete(onDispose);
+      lifetime.releases.add(onDispose);
+    } else {
+      entry.unlink = () => source.removeEventListener('dispose', onDispose);
+      source.addEventListener('dispose', onDispose);
+    }
   }
   /** PMREMGenerator.fromScene for a renderer-route capture texture
    * (createPMREMGeneratorClass): the application's own generator renders the
    * captured scene through the host at this preparation boundary. */
-  async function generateScene(texture) {
+  async function generateScene(texture, read = bindingOf) {
     live();
     const c = texture.f3dCapture;
     if (!c?.scene?.isObject3D) fail('SOURCE', 'Expected a PMREM scene capture');
@@ -604,10 +636,10 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
     host.begin(); captureRoot = c.scene;
     try { target = generator.fromScene(c.scene, c.sigma, c.near, c.far, {size: c.size, position: c.position}); }
     finally { draws = host.end(); captureRoot = null; }
-    const sampler = await execute(draws);
+    const sampler = await execute(draws, read);
     live();
     const out = targetTexture(target);
-    for (const [rt, t] of targets) if (rt !== target && rt !== generator._pingPongRenderTarget && ![...done.values(), ...cubes.values(), ...scenes.values()].some(e => e.target === rt)) { t.texture.destroy(); t.depth?.destroy(); targets.delete(rt); }
+    releaseTemporaryTargets(target);
     const entry = {target, binding: {view: out.view, sampler, sampleType: 'float'}};
     scenes.set(texture, entry); outputs.set(target.texture, entry);
     releaseWith(texture, scenes, entry);
@@ -616,33 +648,45 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
   /** WebGLEnvironments.getCube: r186 WebGLCubeRenderTarget(image.height)
    * .fromEquirectangularTexture(renderer, texture), run unchanged against the
    * recording host (CubeCamera's six face renders), then mipmaps if requested. */
-  async function convert(source) {
+  function recordCube(source, accept) {
     live();
     if (!cubeSourceComplete(T, source)) fail('SOURCE', 'Expected a ready equirectangular texture');
     const target = new T.WebGLCubeRenderTarget(source.image.height);
     let draws;
-    host.begin();
+    host.begin(accept);
     try { target.fromEquirectangularTexture(host, source); }
     finally { draws = host.end(); }
-    const sampler = await execute(draws, samplerState(target.texture));
+    return {target, draws};
+  }
+  async function convert(source, read = bindingOf) {
+    live();
+    const packet = recorded?.(source, true, true);
+    const previous = cubes.get(source);
+    if (packet && previous && packet.target !== previous.target) previous.release();
+    const {target, draws} = packet ?? recordCube(source);
+    const sampler = await execute(packet ? draws.map(draw => ({...draw})) : draws, read, samplerState(target.texture));
     live();
     const out = targetTexture(target), tex = target.texture;
     const entry = {target, binding: {view: out.view, sampler, sampleType: 'float'}};
     cubes.set(source, entry); outputs.set(tex, entry);
-    releaseWith(source, cubes, entry);
+    releaseWith(source, cubes, entry, packet?.lifetime);
     return tex;
   }
-  return Object.freeze({
+  if (!device) return Object.freeze({recordTexture, recordCube, dispose: () => dispose()});
+  const cache = {
     /** {state: 'ready', texture} | {state: 'incomplete'} | {state: 'needed'} | {state: 'direct'} */
     lookup(source) {
       const kind = pmremSourceKind(T, source);
       if (kind === 'direct') return {state: 'direct'};
       const entry = done.get(source);
+      // A recorded conversion owns its accepted upload. onUpdate may
+      // already have discarded the public pixels before preparation.
+      const packet = recorded?.(source);
+      if (packet && packet.target !== entry?.target) return {state: 'needed'};
       if (source.isRenderTargetTexture && source.pmremVersion !== (entry?.target.texture.pmremVersion ?? 0)) return {state: 'needed'};
       if (entry) return {state: 'ready', texture: entry.target.texture};
       return pmremSourceComplete(T, source) ? {state: 'needed'} : {state: 'incomplete'};
     },
-    generate, convert, generateScene,
     /** A renderer-route PMREMGenerator.fromScene result: ready once generated. */
     lookupScene(texture) {
       const entry = scenes.get(texture);
@@ -653,6 +697,8 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
      * the source's reflection/refraction mapping (mapTextureMapping). */
     lookupCube(source) {
       const entry = cubes.get(source);
+      const packet = recorded?.(source, false, true);
+      if (packet && packet.target !== entry?.target) return {state: 'needed'};
       if (entry) {
         entry.target.texture.mapping = source.mapping === T.EquirectangularRefractionMapping ? T.CubeRefractionMapping : T.CubeReflectionMapping;
         return {state: 'ready', texture: entry.target.texture};
@@ -663,6 +709,19 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
     binding: texture => outputs.get(texture)?.binding,
     /** Destroy textures of disposed sources once no published mesh uses them. */
     collect() { for (const rt of retired.splice(0)) { targets.get(rt)?.texture.destroy(); targets.get(rt)?.depth?.destroy(); targets.delete(rt); } },
+  };
+  return Object.freeze({...cache, generate, convert, generateScene,
+    // WebGLEnvironments belongs to a renderer. Each bridge supplies its
+    // own texture bindings for new conversions without taking ownership
+    // of the completed targets or leaving its scene in the shared cache.
+    forScene(read) {
+      return Object.freeze({...cache,
+        generate: source => generate(source, read),
+        convert: source => convert(source, read),
+        generateScene: texture => generateScene(texture, read),
+        dispose() { read = null; },
+      });
+    },
     dispose() { dispose(); },
   });
 }

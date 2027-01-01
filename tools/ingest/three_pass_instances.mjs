@@ -48,7 +48,7 @@ export function captureThreePassLight(three, source) {
 export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, maxMeshes = 256} = {}) {
   const history = createWebGLInstanceHistory({maxBytes, maxAttributes: maxMeshes * 16, geometry: true});
   const geometry = createThreePassGeometry(three, history, {maxGeometries: maxMeshes * 4, maxBytes});
-  const skeletons = createThreePassSkeletons(three);
+  const skeletons = createThreePassSkeletons(three, history);
   history.defaultVertexUpload = three.BufferAttribute.prototype.onUploadCallback;
   history.geometryView = geometry.live;
   history.wireframeGeometry = geometry.wireframeGeometry;
@@ -119,7 +119,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     return state;
   }
   function capture(root, camera, frame, {maxValues = 1048576, sortObjects = true, required = true, captureTexture = null,
-    shadowCasters = null, selectShadowCasters = null, selectRoomProp = null, stageCasters = false, intersectsCamera = null} = {}) {
+    shadowCasters = null, selectShadowCasters = null, reserveShadowTargets = null, selectRoomProp = null, stageCasters = false, intersectsCamera = null} = {}) {
     if (!frame?.objects) return null;
     const candidates = new Map(), deformationObjects = new Set(), skeletonSources = new Set();
     for (const source of frame.objects.keys()) {
@@ -292,12 +292,18 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       if (liveProjection && !deferCulling && selected.has(object) && !roomOnly?.has(object))
         deferCulling = hasPendingHook(object);
     }
-    let primitives = required || shadowCasters ? null : {calls: 0, triangles: 0, lines: 0, points: 0};
+    let primitives = required ? null : {calls: 0, triangles: 0, lines: 0, points: 0};
+    const shadowRanges = primitives && shadowCasters ? [] : null;
+    const shadowPrimitives = shadowRanges && {calls: 0, triangles: 0, lines: 0, points: 0};
+    let firstList = 3, firstEnvironment, convertPanorama = false, directCubes, standardLighting = false, dfgLut = false, transmission = false;
+    let opaque, coldOpaque, beforeEnvironment;
     function countDraw(source, shape, material, group) {
       if (!material || !primitives) return;
       const selectedMaterial = frame.overrideMaterial && material.allowOverride === true ? frame.overrideMaterial : material;
       const effective = materialState(selectedMaterial);
-      if (effective.transmission > 0 || shape.instanced) { primitives = null; return; }
+      const glass = effective.transmission > 0;
+      if (shape.instanced || (glass && (!opaque || camera.isArrayCamera))) { primitives = null; return; }
+      if (glass && !frame.overrideMaterial) transmission = true;
       const instances = source.isInstancedMesh ? source.count : 1;
       if (!instances) return;
       const wire = source.isMesh && wireframes.get(selectedMaterial);
@@ -309,9 +315,46 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       if (count < 0 || !Number.isFinite(count)) return;
       const mode = source.isPoints ? POINTS : wire || source.isLineSegments ? LINES :
         source.isLine ? source.isLineLoop ? LINE_LOOP : LINE_STRIP : TRIANGLES;
+      if (shadowRanges && shadowCasters.has(source)) {
+        shadowRanges.push({source, material, count, mode, instances});
+        if (!colorSelected.has(source)) return;
+      }
+      // WebGLRenderLists partitions before sorting. An earlier transparent
+      // grid in the scene graph cannot precede an opaque reflection, even
+      // with sortObjects off. A mixed opaque list can also have ordinary
+      // draws before the first material that needs a conversion.
+      const listed = selectedMaterial === material ? effective : materialState(material);
+      const list = listed.transmission > 0 ? 1 : listed.transparent === true ? 2 : 0;
+      const lit = effective.isMeshStandardMaterial || effective.isMeshLambertMaterial || effective.isMeshPhongMaterial;
+      const map = (lit || effective.isMeshBasicMaterial) && Object.getOwnPropertyDescriptor(effective, 'envMap');
+      if (lit || effective.isMeshBasicMaterial) dfgLut = true;
+      if (effective.isMeshStandardMaterial && (map?.value || Object.getOwnPropertyDescriptor(root, 'environment')?.value ||
+          shadowRanges || lights.size)) standardLighting = true;
+      if (!effective.isMeshStandardMaterial && map?.value?.isCubeTexture)
+        (directCubes ??= new Set()).add(map.value);
+      if (list < firstList || list === firstList && firstEnvironment !== null) {
+        const direct = !effective.isMeshStandardMaterial && !!map?.value;
+        const mapping = direct && Object.getOwnPropertyDescriptor(map.value, 'mapping')?.value;
+        const panorama = direct && (mapping === three.EquirectangularReflectionMapping || mapping === three.EquirectangularRefractionMapping);
+        const texture = panorama ? map.value : lit && map && Object.hasOwn(map, 'value') && !direct
+          ? map.value ?? Object.getOwnPropertyDescriptor(root, 'environment')?.value : null;
+        if (list < firstList) { firstList = list; firstEnvironment = undefined; }
+        // Keep a shared warm binding even if some opaque draws are unlit.
+        // No source yet is distinct from conflicting conversion requests.
+        if (texture || list || camera.isArrayCamera || frame.overrideMaterial) {
+          if (firstEnvironment === undefined) { firstEnvironment = texture ?? null; convertPanorama = panorama; }
+          else if (firstEnvironment !== texture || convertPanorama !== panorama) firstEnvironment = null;
+        }
+        if (!list && coldOpaque) coldOpaque.push({source, material, texture, panorama, count, mode, instances,
+          dfg: lit || effective.isMeshBasicMaterial});
+      }
       updateWebGLInfo(three, primitives, count, mode, instances);
       if (effective.transparent === true && effective.side === three.DoubleSide && effective.forceSinglePass === false)
         updateWebGLInfo(three, primitives, count, mode, instances);
+      // renderTransmissionPass repeats only the opaque list and the back
+      // faces of double-sided glass. A transparent overlay is never repeated.
+      if (opaque && (glass ? effective.side === three.DoubleSide : !effective.transparent))
+        updateWebGLInfo(three, opaque, count, mode, instances);
     }
     const projectedDraws = projectUploads && new Map();
     function selectRange(source, shape, material, group) {
@@ -362,6 +405,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
         if (projectedDraws) draw.visible = visible;
         if (!visible) continue;
         shape.morphSelected = true;
+        if (candidate.skinned || candidate.morph) shape.deformed = true;
         if (source.isSkinnedMesh) skeletonTextures.add(source.skeleton);
         if (source.isInstancedMesh && candidate.morph) morphTextures.add(source.morphTexture);
         selectRange(source, shape, material, group);
@@ -630,10 +674,23 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     // Preserve the source's public update and lazy texture creation effects at
     // acceptance. Private views recompute only from frozen bones during draws.
     for (const skeleton of selectedSkeletons) skeleton.update();
+    reserveShadowTargets?.();
     for (const skeleton of skeletonTextures) if (skeleton.boneTexture === null) skeleton.computeBoneTexture();
     for (const source of skeletonSources) skeletonPackets.set(source, skeletons.capture(source));
     for (const [source, shape] of shapes) geometryPackets.set(source, geometry.capture(shape, accepted));
     const deformations = new Set(), projectedMaterials = uploaded ? new Set() : null;
+    // Most scenes have no transmission pass. Check the selected materials
+    // once after upload callbacks so those draws only need one tally.
+    if (primitives && !frame.overrideMaterial) for (const material of frame.materials.values()) {
+      if (!opaque && Object.getOwnPropertyDescriptor(material, '_transmission')?.value > 0)
+        opaque = {calls: 0, triangles: 0, lines: 0, points: 0};
+      if (!coldOpaque && frame.materials.size > 1 && !camera.isArrayCamera && history.pendingEnvironment) {
+        const map = Object.getOwnPropertyDescriptor(material, 'envMap');
+        const lit = material.isMeshStandardMaterial || material.isMeshLambertMaterial || material.isMeshPhongMaterial;
+        const texture = map && (map.value ?? (lit && Object.getOwnPropertyDescriptor(root, 'environment')?.value));
+        if (texture && history.pendingEnvironment(texture, !!map.value && !material.isMeshStandardMaterial)) coldOpaque = [];
+      }
+    }
     // Queued views skip a second whole-object frustum test. Preserve the
     // original decision separately for pass-local instance range tests.
     let trimInstances;
@@ -688,7 +745,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
           : picked === true ? materials : null;
         // Count ordinary color packets after upload callbacks have selected
         // the final material values, before private instance trimming.
-        if (active && primitives) {
+        if (primitives && (active || shadowCasters?.has(source) && selected.has(source))) {
           const shape = shapes.get(candidate.geometry);
           if (Array.isArray(materials)) {
             for (const group of candidate.groups ?? shape.groups) countDraw(source, shape, materials[group.materialIndex], group);
@@ -729,9 +786,59 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       state.refs++;
       history.markPrivateGeometry(state.view);
     }
+    if (primitives && firstEnvironment && coldOpaque?.some(draw => !draw.texture)) {
+      // For a shared environment only the first use can reset info. Equal
+      // material IDs sample the same image, so variant/Z ties don't matter.
+      const order = (a, b) => a.groupOrder - b.groupOrder || orders.get(a.source) - orders.get(b.source) ||
+        a.material.id - b.material.id;
+      let first;
+      for (const draw of coldOpaque) {
+        if (sortObjects) {
+          draw.groupOrder = 0;
+          for (let p = draw.source.parent; p && hierarchy.has(p); p = p.parent) {
+            if (p.isGroup && (layers.get(p) & camera.layers.mask)) { draw.groupOrder = orders.get(p); break; }
+            if (p === root) break;
+          }
+        }
+        if (!draw.texture) continue;
+        if (!first || sortObjects && order(draw, first) < 0) first = draw;
+      }
+      if (first) {
+        beforeEnvironment = {calls: 0, triangles: 0, lines: 0, points: 0, dfg: false};
+        for (const draw of coldOpaque) {
+          if (draw === first && !sortObjects) break;
+          if (sortObjects && order(draw, first) >= 0) continue;
+          beforeEnvironment.dfg ||= draw.dfg;
+          updateWebGLInfo(three, beforeEnvironment, draw.count, draw.mode, draw.instances);
+        }
+      }
+    }
+    if (transmission && primitives) {
+      primitives.calls += opaque.calls;
+      primitives.triangles += opaque.triangles;
+      primitives.lines += opaque.lines;
+      primitives.points += opaque.points;
+    }
     pendingBytes += bytes;
     let released = false, publishedLod = false;
-    return {objects, hierarchy, visibility, layers, orders, lights, geometries, values, bytes, wireframes, trimInstances, deformations, deformationObjects, lods: frame.lods, roomOnly, staging, primitives,
+    return {objects, hierarchy, visibility, layers, orders, lights, geometries, values, bytes, wireframes, trimInstances, deformations, lods: frame.lods, roomOnly, staging, primitives,
+      firstEnvironment: primitives && firstEnvironment, convertPanorama, beforeEnvironment, directCubes: primitives && directCubes,
+      standardLighting, dfgLut, transmission, programDeformation: required || !!selectShadowCasters,
+      projectDeformationTextures(textures, frame) {
+        if (!deformations.size) return;
+        for (const skeleton of skeletonTextures) textures.projectTexture(skeleton.boneTexture);
+        for (const packet of geometryPackets.values())
+          if (packet.morphAtlas) textures.projectTexture(packet.morphAtlas, frame);
+      },
+      shadowPrimitives,
+      countShadow(frustum, selectVariant) {
+        if (!primitives || !shadowRanges) return;
+        for (const {source, material, count, mode, instances} of shadowRanges)
+          if (!source.frustumCulled || source.intersectsFrustum(frustum)) {
+            selectVariant?.(material);
+            updateWebGLInfo(three, shadowPrimitives, count, mode, instances);
+          }
+      },
       projectedMaterials, projectedGroups, geometryView: source => geometryPackets.get(source)?.view,
       geometrySafe: capturedVertices => [...geometryPackets.values()].every(packet => packet.safe(capturedVertices)),
       deformationSafe: () => [...skeletonPackets.values()].every(packet => packet.safe()) &&
@@ -792,7 +899,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     }
   }
   return {history, capture,
-    dispose() { for (const [source, state] of sources) source.removeEventListener('dispose', state.dispose); sources.clear(); rigidSources = new WeakMap(); skeletons.dispose(); geometry.dispose(); history.dispose(); },
+    dispose() { for (const [source, state] of sources) source.removeEventListener('dispose', state.dispose); sources.clear(); rigidSources = new WeakMap(); skeletons.dispose(); geometry.dispose(); history.dispose(); history.device = null; },
     get pendingBytes() { return pendingBytes; },
   };
 }

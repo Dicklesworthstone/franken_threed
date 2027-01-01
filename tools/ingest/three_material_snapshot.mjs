@@ -274,11 +274,20 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
     const morphs = data(data(object, 'geometry'), 'morphAttributes');
     return morphs && dataOnly(morphs) && (allowDeformations || Object.values(morphs).every(value => Array.isArray(value) && value.length === 0));
   };
-  const ordinaryObject = (object, capturedDeformation = false) => {
+  const ordinaryObject = (object, capturedGeometry = false) => {
     if (!(object instanceof three.Object3D) || !dataOnly(object)) return false;
     const skinned = data(object, 'isSkinnedMesh') === true;
+    // The stock helper updates its line positions during the single public
+    // world update, even when hidden. Capture the resulting buffer version.
+    const helper = allowDeformations && copyMaterialValues && three.SkeletonHelper && object instanceof three.SkeletonHelper;
+    if (helper) {
+      const geometry = data(object, 'geometry'), position = data(data(geometry, 'attributes'), 'position');
+      if (data(geometry, 'getAttribute') !== three.BufferGeometry.prototype.getAttribute ||
+          !(position instanceof three.Float32BufferAttribute) ||
+          data(position, 'setXYZ') !== three.BufferAttribute.prototype.setXYZ) return false;
+    }
     const prototype = object instanceof three.Camera ? three.Camera.prototype :
-      skinned && allowDeformations ? three.SkinnedMesh?.prototype : three.Object3D.prototype;
+      skinned && allowDeformations ? three.SkinnedMesh?.prototype : helper ? three.SkeletonHelper.prototype : three.Object3D.prototype;
     if (!prototype) return false;
     if (data(object, 'updateMatrixWorld') !== prototype.updateMatrixWorld ||
         data(object, 'updateMatrix') !== three.Object3D.prototype.updateMatrix ||
@@ -286,7 +295,7 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
         data(object, 'onAfterRender') !== three.Object3D.prototype.onAfterRender ||
         skinned && !allowDeformations || data(object, 'isBatchedMesh') ||
         data(object, 'isInstancedMesh') && !ordinaryInstances(object)) return false;
-    if (allowDeformations && !capturedDeformation && !isOrdinaryPassDeformation(three, object, {maxValues})) return false;
+    if (allowDeformations && !capturedGeometry && !isOrdinaryPassDeformation(three, object, {maxValues})) return false;
     if (data(object, 'isLOD') && data(object, 'update') !== three.LOD?.prototype.update) return false;
     const type = [three.SkinnedMesh, three.Mesh, three.Line, three.Points, three.Sprite].find(Type => Type && object instanceof Type);
     if (type && data(object, 'intersectsFrustum') !== type.prototype.intersectsFrustum) return false;
@@ -444,8 +453,9 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
       // geometry replacements belong to the next call, while callbacks on the
       // original source objects and captured resources remain guarded.
       const captured = selection?.instanceFrame;
-      const geometry = captured?.geometries.has(object) ? captured.geometries.get(object) : data(object, 'geometry');
-      if (!ordinaryObject(object, captured?.deformationObjects?.has(object)) || !ordinaryGeometry(geometry)) return false;
+      const capturedGeometry = captured?.geometries.has(object);
+      const geometry = capturedGeometry ? captured.geometries.get(object) : data(object, 'geometry');
+      if (!ordinaryObject(object, capturedGeometry) || !ordinaryGeometry(geometry)) return false;
       const children = captured?.hierarchy.get(object) ?? selectorArray(data(object, 'children'), maxNodes);
       if (!children || children.some(child => !seen.has(child))) return false;
     }
@@ -544,6 +554,28 @@ function cameraImage(three, texture, typed, channels, remaining, webgl) {
   return {bytes, external: kind ? {width, height, kind} : null, input: {version, dataReady, data: captured}};
 }
 
+// A cubemap has one upload version and six independent byte sources.
+// WebGLTextures reads the outer texture's type and unpack alignment.
+function cubeImage(three, texture, channels, remaining) {
+  const {source, version, type, unpackAlignment} = texture;
+  if (!version || !source.dataReady || !Array.isArray(source.data) || source.data.length !== 6) return;
+  const faces = selectorArray(source.data, 6);
+  if (!faces) return;
+  const images = [];
+  let bytes = 0;
+  for (const face of faces) {
+    if (!face || Object.getPrototypeOf(face) !== three.DataTexture.prototype || !dataOnly(face) ||
+        !face.source || !dataOnly(face.source) || !face.source.dataReady) return;
+    const image = cameraImage(three, {source: face.source, version, type, unpackAlignment}, true, channels, remaining - bytes, true);
+    if (!image?.bytes) return;
+    bytes += image.bytes;
+    images.push(Object.create(three.DataTexture.prototype, {
+      isDataTexture: {value: true}, source: {value: image.input},
+    }));
+  }
+  return {bytes, input: {version: source.version, dataReady: true, data: images}};
+}
+
 // Visit the ordinary mesh UV bindings without evaluating property getters.
 // The r186 physical factors have own backing fields. A dormant extension
 // must not reserve pixels or publish a Texture.matrix update.
@@ -582,26 +614,32 @@ export function someThreeStudioMap(m, webgl, visit) {
 // application has already drawn another frame. Copy each pending image
 // generation once, but keep the UV transform local to the accepted draw.
 // This is a CPU input for the existing texture owner, never a GPU binding.
-export function captureThreeDataMaps(three, frame, nodes, history, remaining, webgl, publishedMapSource) {
+export function captureThreeDataMaps(three, frame, nodes, history, remaining, webgl, publishedMapSource, environments) {
   const instances = frame.instanceFrame;
   let inputs, sampled;
-  function capture(texture) {
+  function capture(texture, environment = false) {
     if (!texture) return;
     if (inputs?.has(texture)) { sampled = true; return; }
     const prototype = Object.getPrototypeOf(texture), typed = prototype === three.DataTexture?.prototype;
-    if (!typed && prototype !== three.CanvasTexture?.prototype && prototype !== three.Texture?.prototype) return;
+    const cube = webgl && prototype === three.CubeTexture?.prototype && (environment || instances?.directCubes?.has(texture));
+    if (environment && !typed && !cube) return;
+    if (!typed && !cube && prototype !== three.CanvasTexture?.prototype && prototype !== three.Texture?.prototype) return;
     // Only the WebGL projection owns a synchronous draw. A fixed node
     // selection alone cannot acknowledge the application's upload.
     if (!dataOnly(texture) || texture.isRenderTargetTexture ||
-        texture.onUpdate !== null && !(webgl && instances && typed && typeof texture.onUpdate === 'function') ||
+        texture.onUpdate !== null && !(webgl && instances && (typed || cube) && typeof texture.onUpdate === 'function') ||
         !Array.isArray(texture.mipmaps) || texture.mipmaps.length ||
         data(texture, 'updateMatrix') !== three.Texture.prototype.updateMatrix ||
         data(texture, 'clearUpdateRanges') !== three.Texture.prototype.clearUpdateRanges) return;
     const channels = texture.format === three.RGBAFormat ? 4 : texture.format === three.RGFormat ? 2 :
       texture.format === three.RedFormat ? 1 : 0;
     if (!channels || channels !== 4 && !(webgl && typed)) return;
+    if (cube && texture.mapping !== three.CubeReflectionMapping && texture.mapping !== three.CubeRefractionMapping) return;
+    if (environment && typed && texture.mapping !== three.EquirectangularReflectionMapping &&
+        texture.mapping !== three.EquirectangularRefractionMapping) return;
     const source = texture.source;
     if (!source || !dataOnly(source)) return;
+    if (environment && (!texture.version || !source.dataReady || source.data == null)) return;
     for (const v of [texture.offset, texture.repeat, texture.center])
       if (!v || Object.getPrototypeOf(v) !== three.Vector2.prototype || !dataOnly(v) ||
           !Number.isFinite(v.x) || !Number.isFinite(v.y)) return;
@@ -618,10 +656,10 @@ export function captureThreeDataMaps(three, frame, nodes, history, remaining, we
       const resident = !publication && publishedMapSource?.(texture);
       const ranges = webgl && !resident ? selectorArray(texture.updateRanges, 1048576) : [];
       // WebGLTextures.updateTexture addresses partial requests in RGBA units.
-      if (!ranges || channels !== 4 && ranges.length || ranges.some(r => !r || !dataOnly(r))) return;
+      if (!ranges || (cube || channels !== 4) && ranges.length || ranges.some(r => !r || !dataOnly(r))) return;
       const image = resident ? {bytes: 0, resident: true,
         input: {version: source.version, dataReady: source.dataReady, data: null}} :
-        cameraImage(three, texture, typed, channels, remaining, webgl);
+        cube ? cubeImage(three, texture, channels, remaining) : cameraImage(three, texture, typed, channels, remaining, webgl);
       if (!image) return;
       remaining -= image.bytes;
       // An earlier queued upload can still own part of the public range
@@ -646,7 +684,7 @@ export function captureThreeDataMaps(three, frame, nodes, history, remaining, we
     // must not replay it when the WebGPU upload catches up.
     const onUpdate = texture.onUpdate;
     if (onUpdate) descriptors.onUpdate = {value: null, enumerable: true};
-    const input = {view: Object.create(prototype, descriptors), publication, onUpdate};
+    const input = {view: Object.create(prototype, descriptors), publication, onUpdate, environment};
     (inputs ??= new Map()).set(texture, input);
     sampled = true;
   }
@@ -674,6 +712,15 @@ export function captureThreeDataMaps(three, frame, nodes, history, remaining, we
       // that boundary before queued draws reach their first preparation.
       if (!webgl && sampled) (frame.mapLifetimes ??= new Map()).set(item, null);
     }
+  }
+  if (webgl && instances?.directCubes) for (const cube of instances.directCubes) capture(cube);
+  if (environments) for (const source of environments) capture(source, true);
+  const cutouts = frame.shadowFrame?.cutoutMaps;
+  if (cutouts) for (const texture of cutouts) {
+    // A color sample already requires the image, even if all shadow
+    // faces cull this material. Only shadow-exclusive inputs are optional.
+    if (inputs?.has(texture)) cutouts.delete(texture);
+    else capture(texture);
   }
   return inputs;
 }

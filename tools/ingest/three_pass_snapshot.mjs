@@ -190,6 +190,32 @@ export function createThreePassSnapshots(T, {targets = null, maxBytes = 32 * 102
     record.targetReleases.length = 0;
     record.data = record.camera = null;
   }
+  // A FullScreenQuad reuses its mesh across passes. Count the accepted
+  // projection, before another pass installs its material or draw range.
+  // Wireframe counts depend on the renderer's uploaded edge index.
+  function projectMesh(mesh, camera, sourceGeometry, history) {
+    if (!mesh) return null;
+    const {geometry, material} = mesh;
+    const empty = {calls: 0, triangles: 0};
+    if (!mesh.visible || !(mesh.layers.mask & camera.layers.mask)) return empty;
+    if (mesh.frustumCulled) {
+      if (!T.Frustum || geometry.computeBoundingSphere !== T.BufferGeometry.prototype.computeBoundingSphere) return null;
+      const vp = new T.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+      const frustum = new T.Frustum().setFromProjectionMatrix(vp, T.WebGLCoordinateSystem, camera.reversedDepth);
+      if (!frustum.intersectsObject(mesh)) return empty;
+    }
+    // WebGLObjects sees the public geometry before material visibility.
+    // Private views may outlive a dispose(), but cannot restore residency.
+    history.projectGeometry(sourceGeometry);
+    if (!material.visible) return empty;
+    if (material.wireframe) return null;
+    const {start, count} = geometry.drawRange;
+    const limit = geometry.index?.count ?? geometry.attributes.position.count;
+    const vertices = Math.min(start + count, limit) - Math.max(0, start);
+    if (vertices < 0 || !Number.isFinite(vertices)) return empty;
+    const calls = material.transparent === true && material.side === T.DoubleSide && material.forceSinglePass === false ? 2 : 1;
+    return {calls, triangles: calls * (vertices / 3)};
+  }
   function capture(root, camera, overrideMaterial = null, vertexLimit = maxVertices) {
     live();
     if (overrideMaterial) {
@@ -418,7 +444,7 @@ export function createThreePassSnapshots(T, {targets = null, maxBytes = 32 * 102
       record.installed = true; state.record = record;
     }
     return Object.freeze({root: state.root, camera: cameraData, material: overrideMaterial ? state.material : null,
-      bytes, targetEntries, check, install,
+      bytes, targetEntries, check, install, projectMesh: history => projectMesh(rootData, cameraData, sourceGeometry, history),
       release() { if (!record.pending) return; record.pending = false; collect(record); }});
   }
   return Object.freeze({capture,
@@ -803,6 +829,7 @@ function createPMREMSceneSnapshots(T, {maxBytes, maxCaptureBytes, maxRoots, maxV
         camera.coordinateSystem, camera.reversedDepth));
     }
     const selectedOwners = new Set(), selectedMaterials = new Map(), selectedMorphs = new Set(), sceneLights = [], visible = [root];
+    const selectedGeometries = new Set();
     const skeletonUpdates = frusta.map(() => new Set()), skeletonTextures = frusta.map(() => new Set());
     while (visible.length) {
       const object = visible.pop(); if (object.visible === false) continue;
@@ -829,6 +856,7 @@ function createPMREMSceneSnapshots(T, {maxBytes, maxCaptureBytes, maxRoots, maxV
           if (materials.some(([material]) => material?.visible)) skeletonTextures[face].add(object.skeleton);
         }
         // WebGLObjects uploads vertex/instance data before material selection.
+        selectedGeometries.add(geometry);
         for (const attribute of Object.values(geometry.attributes))
           selectedOwners.add(attribute.isInterleavedBufferAttribute ? attribute.data : attribute);
         if (object.isInstancedMesh) for (const owner of sourceResources.get(object)) selectedOwners.add(owner);
@@ -1168,6 +1196,9 @@ function createPMREMSceneSnapshots(T, {maxBytes, maxCaptureBytes, maxRoots, maxV
       let released = false;
       return Object.freeze({root: state.root, camera: captureThreeCamera(T, camera), overrideMaterial: overrideView, bytes: charged, install, retain,
         prepareUniforms() { if (usesDFG) threeProgramDFGLUT(T); },
+        projectMesh(history) {
+          for (const geometry of selectedGeometries) history.projectGeometry(geometry);
+        },
         preparation() {
           live(); if (!record.pending) fail('RELEASED', 'PMREM scene capture was released');
           const owners = new Map(), waiting = [];

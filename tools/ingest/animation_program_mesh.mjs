@@ -40,7 +40,7 @@ const VERTEX = 1, FRAGMENT = 2;
 // Reserve an unused input only for the expanded variant. The ordinary indexed
 // pipeline remains available for draws that cannot fit the corner cache.
 function cornerIdLocation(device, layouts, reflection, vertex) {
-  if (!reflection.viewPositionDerivatives || !reflection.usesVertexIndex ||
+  if (!reflection.usesVertexIndex ||
       !vertex.includes('@builtin(vertex_index) f3d_vertex_index: u32') ||
       layouts.length >= (device.limits.maxVertexBuffers ?? 8) ||
       layouts.length + 1 + (reflection.textures.length ? 2 : 1) > (device.limits.maxBindGroupsPlusVertexBuffers ?? 24)) return null;
@@ -106,6 +106,11 @@ export function createProgramMeshes({device, format, colorFormats = format === n
       fail('ANIMATION_RENDER_OPTIONS', 'Unsupported flat-varying topology');
     // Point sprites: one instance per source vertex (6-vertex quad each).
     const layouts = points ? geometry.layouts.map(l => ({...l, stepMode: 'instance'})) : [...geometry.layouts];
+    // Keep instance runs on their indexed path. Their accepted firstInstance
+    // and index range are selected together after frustum trimming.
+    const normalCorners = reflection.viewPositionDerivatives === true ||
+      (reflection.normalDerivatives === true || reflection.bumpDerivatives === true) &&
+      !geometry.instanced && !layouts.some(l => l.stepMode === 'instance');
     for (const location of geometry.channels.missing)
       layouts.push({arrayStride: 0, stepMode: 'vertex', attributes: [{shaderLocation: location, offset: 0, format: 'float32x4'}]});
     const issue = ({vertex, fragment, reflection}, uniformLayout, textures, immediate) => scoped(device, () => {
@@ -119,7 +124,7 @@ export function createProgramMeshes({device, format, colorFormats = format === n
       const sampleTypeOf = (t, i) => t.sampleType === 'float' && textures?.[i].sampleType === 'unfilterable-float' ? 'unfilterable-float' : t.sampleType;
       const vertexModule = gpuProgramModule(device, {label: `${label}/vertex`, code: vertex});
       const fragmentModule = gpuProgramModule(device, {label: `${label}/fragment`, code: fragment});
-      const idLocation = topology === 'triangles' && !provoking && geometry.corners
+      const idLocation = topology === 'triangles' && !provoking && geometry.corners && normalCorners
         ? cornerIdLocation(device, layouts, reflection, vertex) : null;
       const primitiveTopology = points ? 'triangle-list' : provoking === 'line-strip' ? 'line-list' : {triangles: 'triangle-list', lines: 'line-list', 'line-strip': 'line-strip', points: 'point-list'}[topology];
       if (!primitiveTopology) fail('ANIMATION_RENDER_OPTIONS', 'Invalid program topology');
@@ -249,11 +254,11 @@ export function createProgramMeshes({device, format, colorFormats = format === n
       shaderSource: {vertex, fragment},
       pipelines: {normal: pipelines[0], flipped: pipelines[1]}, geometrySignature: geometry.signature,
       points, provoking, topology,
-      // Shared indexed corners on Metal can change both flat face normals
-      // and implicit cube-map LOD. Preserve the provoking-vertex path.
+      // Shared indexed corners on Metal can change flat face normals,
+      // bump gradients, geometry roughness and implicit cube LOD.
       cornerPipelines: pipelines[2] ? {normal: pipelines[2], flipped: pipelines[3]} : null,
       independentCorners: topology === 'triangles' && !provoking && (pipelines[2] != null ||
-        !reflection.usesVertexIndex && (reflection.viewPositionDerivatives === true ||
+        !reflection.usesVertexIndex && (normalCorners ||
           reflection.implicitCubeLod === true && reflection.textures.some((t,i) =>
             t.dimension === 'cube' && textures[i].samplerDescriptor?.lodMaxClamp !== 0))),
       blended: !!raster.blend, alphaMode: raster.blend ? 'BLEND' : 'OPAQUE', blendConstant: raster.blendConstant ?? null, stencilReference,

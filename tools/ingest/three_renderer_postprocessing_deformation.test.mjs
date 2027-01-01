@@ -105,6 +105,31 @@ function animatedMesh(t, {skin = false, morph = false, relative = false} = {}) {
   return {mesh, geometry, material, root, tip, skeleton, target};
 }
 
+test('an accepted public bone texture supplies the private palette without consuming another texture ID', () => {
+  const owner = createThreePassSkeletons(T), skeleton = new T.Skeleton([new T.Bone()]);
+  skeleton.update(); skeleton.computeBoneTexture();
+  const original = skeleton.boneTexture, version = original.source.version;
+  let disposals = 0;
+  original.addEventListener('dispose', () => disposals++);
+  const packet = owner.capture(skeleton);
+  skeleton.boneMatrices[0] = 7;
+  packet.install();
+  const texture = packet.view.boneTexture;
+  assert.ok(texture instanceof T.DataTexture);
+  assert.notEqual(texture, original);
+  assert.notEqual(texture.source, original.source);
+  assert.equal(texture.image.data, packet.view.boneMatrices);
+  assert.equal(texture.image.data[0], 1);
+  texture.needsUpdate = true;
+  packet.release(); owner.dispose();
+  assert.equal(disposals, 0);
+  assert.equal(original.image.data[0], 7);
+  assert.equal(original.source.version, version);
+  const marker = new T.Texture();
+  assert.equal(marker.id, original.id + 1);
+  marker.dispose(); skeleton.dispose();
+});
+
 test('private bone textures release poses, invalidate on resize and dispose on eviction and shutdown', () => {
   const owner = createThreePassSkeletons(T);
   const source = new T.Skeleton([new T.Bone()]);
@@ -225,6 +250,58 @@ test('a fullscreen pass alternates warm sampler bindings and replaces a resized 
   assert.equal(preparations, cold);
   await initialize(read, 20);
   assert.notEqual(await sample(read), a);
+});
+
+test('ordinary queued WebGL renders retain their accepted poses and morph weights', async t => {
+  const f = await fixture(t), a = animatedMesh(t, {skin: true, morph: true});
+  f.scene.add(a.mesh);
+  const reflection = f.reflection(a.mesh), poses = [];
+  for (const weight of [.25, .75]) {
+    a.tip.rotation.z = weight;
+    a.mesh.morphTargetInfluences[0] = weight;
+    f.renderer.render(f.scene, f.camera);
+    poses.push(sourcePalette(a.mesh));
+    assert.equal(f.renderer.info.memory.textures, 2);
+  }
+  a.tip.rotation.z = -1;
+  a.mesh.morphTargetInfluences[0] = 0;
+  a.mesh.bindMatrixInverse.makeTranslation(4, 5, 6);
+  await drain(f.renderer);
+  const draws = programDraws(f.device);
+  assert.deepEqual(draws.map(draw => uniformFloats(draw, reflection, 'morphTargetInfluences')[0]), [.25, .75]);
+  assert.deepEqual(draws.map(palette), poses);
+  assert.notDeepEqual(poses[0], poses[1]);
+  assert.deepEqual(a.mesh.bindMatrixInverse.elements.slice(12, 15), [4, 5, 6]);
+  assert.equal(a.skeleton.boneTexture.version, 2);
+  assert.equal(f.renderer.info.memory.textures, 2);
+  a.geometry.dispose();
+  assert.equal(f.renderer.info.memory.textures, 1);
+});
+
+test('queued draws charge shared public bone textures once and release the matching palette on disposal', async t => {
+  const a = await fixture(t), b = await fixture(t), {mesh, skeleton} = animatedMesh(t, {skin: true});
+  const sibling = mesh.clone();
+  a.scene.add(mesh, sibling);
+  const draw = f => f.renderer.render(a.scene, f.camera);
+  const counts = () => [a, b].map(f => f.renderer.info.memory.textures);
+  draw(a); draw(b);
+  assert.deepEqual(counts(), [1, 1]);
+  const old = skeleton.boneTexture;
+  skeleton.dispose();
+  assert.deepEqual(counts(), [0, 0]);
+  draw(a);
+  assert.notEqual(skeleton.boneTexture, old);
+  assert.deepEqual(counts(), [1, 0]);
+  await Promise.all([drain(a.renderer), drain(b.renderer)]);
+  assert.deepEqual(counts(), [1, 0]);
+  const texture = draw => [...draw.texturePixels.keys()].find(t => t.format === 'rgba32float' && t.width === 4);
+  const first = texture(programDraws(a.device)[0]), last = texture(programDraws(a.device).at(-1));
+  assert.notEqual(first, last);
+  assert.equal(first.destroyed, true);
+  assert.ok(!last.destroyed);
+  skeleton.dispose();
+  assert.equal(last.destroyed, true);
+  assert.deepEqual(counts(), [0, 0]);
 });
 
 test('drained skinned passes reuse one GPU palette while uploading each accepted pose', async t => {
